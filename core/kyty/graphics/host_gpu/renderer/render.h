@@ -14,12 +14,16 @@
 #include "graphics/host_gpu/renderer/upscaler/upscaler.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
+#include <atomic>
 #include <array>
+#include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -43,6 +47,8 @@ struct RenderExecutorTestAccess;
 struct IndirectThreadPass;
 class RayTracingCheck;
 class WaveSplitCheck;
+extern std::atomic<uint64_t> g_render_begins;  // yotei/debug-markers: dynamic rendering begin/end counts
+extern std::atomic<uint64_t> g_render_ends;
 
 struct TextureDescDerivation {
 	TextureCache::ImageDesc desc;
@@ -85,6 +91,7 @@ struct DrawIndexArgs {
 	uint32_t         first_instance      = 0;
 	DrawOffsetSource offset_source       = DrawOffsetSource::DrawState;
 	DrawIndirectArgs indirect;
+	uint64_t         gpu_instance_address = 0;   // KYTY_GPU_INSTANCES: the instance count is GPU-written here
 };
 
 struct DrawAutoArgs {
@@ -94,6 +101,7 @@ struct DrawAutoArgs {
 	uint32_t         first_instance = 0;
 	DrawOffsetSource offset_source  = DrawOffsetSource::DrawState;
 	DrawIndirectArgs indirect;
+	uint64_t         gpu_instance_address = 0;   // KYTY_GPU_INSTANCES: the instance count is GPU-written here
 };
 
 struct StateKeyCache {
@@ -101,7 +109,8 @@ struct StateKeyCache {
 };
 
 struct SubmitInfo {
-	static constexpr uint32_t MaxSemaphores = 3;
+	// 3 of Kyty's own plus one cross-lane wait per other lane (KYTY_LANES)
+	static constexpr uint32_t MaxSemaphores = 10;
 
 	std::array<vk::Semaphore, MaxSemaphores>          wait_semaphores {};
 	std::array<uint64_t, MaxSemaphores>               wait_ticks {};
@@ -173,6 +182,7 @@ private:
 	vk::CommandBuffer   m_buffer = nullptr;
 	CommandStream*      m_stream = nullptr;
 	bool                m_open   = false;
+	uint32_t            m_lane   = 0;   // the scheduler lane this command buffer belongs to
 	mutable RenderState m_render_state;
 	mutable bool        m_rendering   = false;
 	mutable vk::PipelineStageFlags m_pending_shader_writes;
@@ -198,6 +208,16 @@ public:
 	void DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
 	                      bool async_compute);
 	void ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request);
+	// yotei/debug-markers: native pass in place of a game marker span (native/nativePasses.cpp)
+	void RunNativePass(CommandBuffer& buffer, int pass, bool async_compute);
+	struct NativeParticleDispatch {
+		uint64_t table  = 0;
+		uint32_t groups = 0;
+	};
+	void RunNativeParticles(CommandBuffer& buffer, int kind, const std::vector<NativeParticleDispatch>& items);
+	void RunNativeParticleCall(CommandBuffer& buffer, uint64_t payload);
+	void RunNativeCall(CommandBuffer& buffer, const char* id, uint64_t payload, bool async_compute);
+	void EnsureParticlePipelines();
 	void DispatchIndirectThreads(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
 	                             bool async_compute);
 	RayTracingCheck& RtCheck();
@@ -224,9 +244,25 @@ public:
 	}
 	static ResolvedDraw* WaitResolvedDraw(ResolvedDraw* resolved) noexcept;
 	static void ReleaseResolvedDraw(ResolvedDraw* resolved) noexcept;
+	// KYTY_AHEAD_HEAP_WALK (libprosperopkg-80): an operation the resolve thread only walked (executed as not prepared)
+	[[nodiscard]] static bool IsPrewalk(const ResolvedDraw* resolved) noexcept;
 	enum class AheadNote : uint8_t { NotAttempted, Prepared, NotPrepared, TableSkip };
 	enum class ExecuteCause : uint8_t { TableSkip, Revalidation, NotPrepared, Again, Other, Count };
-	void BeginAheadOperation(ResolvedDraw* resolved, AheadNote note) noexcept;
+	void BeginAheadOperation(ResolvedDraw* resolved, AheadNote note, uint8_t refusal = 0) noexcept;
+	// translatedBypass.h: records the dispatches the bypass host took, with full barriers around them (no-op when none
+	// is pending)
+	void               FlushBypass(CommandBuffer& buffer);
+	[[nodiscard]] bool BypassPending() const noexcept { return m_bypass_pending; }
+	// yotei/debug-markers (KYTY_DISPATCH_TIMES): the program the last dispatch ran (hash, bit 0 images, bit 1 image
+	// heap, bit 2 address writes, bit 3 bypassed); cleared by the caller before each dispatch
+	struct LastDispatch {
+		uint64_t hash  = 0;
+		uint32_t flags = 0;
+	};
+	LastDispatch m_last_dispatch;
+	// the ahead refusal the calling (resolve) thread noted last, 0 = none; the operation carries it to Execute so
+	// the execute-side resolution time is attributed to its cause in [kyty-resolve]
+	[[nodiscard]] static uint8_t TakeAheadRefusal() noexcept;
 	void EndAheadOperation() noexcept;
 	void NoteTableServed() noexcept { m_ahead_table = true; }
 	static void NoteAhead(bool dispatch, AheadNote note, uint64_t ns) noexcept;
@@ -237,6 +273,8 @@ public:
 	}
 	void BeginGuestOperation(uint32_t queue, bool dispatch, bool draw, bool guest_sync);
 	void FlushDeferredDispatchBarrier();
+	// KYTY_LANES: ends the render pass that has shader writes pending (before the execution thread leaves its lane)
+	void EndDeferredShaderWrites();
 	void InvalidateRenderTargetMemo() noexcept;
 	[[nodiscard]] uint64_t DrawWindow() const noexcept { return m_draw_window; }
 
@@ -260,6 +298,8 @@ public:
 	[[nodiscard]] uint32_t TableHint(const HW::Shader& shaders) const noexcept;
 	[[nodiscard]] bool TableDrewDraws() const noexcept { return m_table_drew_draws.load(std::memory_order_relaxed); }
 	void SetTableTicket(const void* ticket) noexcept { m_table_ticket = ticket; }
+	// KYTY_DEBUG_MARKERS=1: the game's marker path of the operation being executed (or null).
+	void SetGuestMarker(const char* marker) noexcept { m_guest_marker = marker; }
 	[[nodiscard]] bool TableXprTry(CommandBuffer& buffer, uint64_t args_addr, uint32_t count, uint32_t stride,
 	                               uint64_t index_base, uint64_t index_bytes, vk::IndexType index_type,
 	                               const DrawIndexArgs* direct, bool clean,
@@ -281,6 +321,12 @@ private:
 	                          bool same_command, bool query_bias);
 
 	bool DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args);
+	// KYTY_GPU_INSTANCES: an indexed-indirect record built on the GPU for the next ExecutePreparedDraw
+	struct GpuInstanceRecord {
+		vk::Buffer buffer;
+		uint64_t   offset = 0;
+	} m_gpu_instance_record {};
+	void BuildGpuInstanceRecord(std::span<const uint32_t> record, uint64_t gpu_instances);
 	bool DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args);
 
 	struct GraphicsBindings {
@@ -569,6 +615,9 @@ private:
 	void                      BindImage(ImageId id, bool storage);
 	void                      BindRenderTarget(ImageId id);
 	void                      ResetBindings();
+	// translatedBypass.h: offers a dispatch to the bypass host; true when it took it (nothing recorded now)
+	[[nodiscard]] bool TryBypassDispatch(CommandBuffer& buffer, const HW::ComputeShaderInfo& cs, uint32_t x, uint32_t y,
+	                                     uint32_t z, uint64_t indirect_args, uint32_t mode, bool async_compute);
 	[[nodiscard]] bool        TryConsumeComputeMetaClear(const ShaderComputeInputInfo& input,
 	                                                     const CommandBuffer&          buffer);
 	[[nodiscard]] bool TryConsumeComputeFill(const ShaderComputeInputInfo& input,
@@ -612,6 +661,8 @@ private:
 	vk::DescriptorSetLayout               m_pssr_descriptor_layout = nullptr;
 	vk::PipelineLayout                    m_pssr_pipeline_layout   = nullptr;
 	vk::Pipeline                          m_pssr_pipeline          = nullptr;
+	vk::PipelineLayout                    m_particle_layout        = nullptr;
+	vk::Pipeline                          m_particle_pipelines[7]  = {};   // kinds 0-3, bin/scatter loops, fused
 	std::vector<UpscalerContext>          m_upscaler_contexts;
 	TableResolutions                      m_table_resolutions;
 	std::deque<TableElements>             m_retired_table_elements;
@@ -641,9 +692,19 @@ private:
 	uint32_t                                           m_shader_write_queue      = 0;
 	bool                                               m_shader_write_deferred   = false;
 	uint32_t                                           m_guest_queue             = 0;
+	const char*                                        m_guest_marker            = nullptr;
 	bool                                               m_deferred_barrier        = false;
 	uint32_t                                           m_deferred_barrier_queue  = 0;
 	bool                                               m_dispatch_chained        = false;
+	// yotei/debug-markers: per-frame barrier statistics ([kyty-barriers] every 10 s) and ceiling-test switches
+	struct BarrierStats {
+		uint64_t ops = 0, queue_switches = 0, dispatches = 0, chained = 0, chained_across = 0, hazard = 0;
+		uint64_t indirect_barriers = 0, flush_sync = 0, flush_draw = 0, flush_queue = 0, flush_other = 0;
+		uint64_t draws_unflushed = 0, callbacks_unflushed = 0, ordered_dispatches = 0, ordered_groups = 0;
+		uint64_t last_ns = 0, last_frame = 0;
+	};
+	BarrierStats                                       m_barrier_stats;
+	void                                               NoteBarrierStats();
 	uint64_t                                           m_linear_copy_shader      = 0;
 	uint64_t                                           m_linear_copy_generation  = 0;
 	uint32_t                                           m_linear_copy_uses        = 0;
@@ -655,12 +716,55 @@ private:
 	ResolvedDraw*                                                  m_resolved_draw = nullptr;
 	[[nodiscard]] ExecuteCause MissingAheadCause() const noexcept;
 	[[nodiscard]] bool         RevalidateAhead(ResolvedDraw& resolved, bool dispatch);
+	[[nodiscard]] bool         ReplayAheadHeap(ProgramResolution& programs, bool dispatch);
 	const ShaderModule* ResolveComputeHere(const HW::ComputeShaderInfo& regs, ShaderComputeInputInfo& input_info);
+	bool         m_bypass_pending = false;
+	uint32_t     m_bypass_lane    = 0;
 	AheadNote    m_ahead_note     = AheadNote::NotAttempted;
+	uint8_t      m_ahead_refusal  = 0;
+
+public:
+	// KYTY_SEQ_TRACE=1 (yotei/debug-markers): the operation being executed (sequence, guest queue), for traces of
+	// execute-side resolutions and marked dispatch hashes (KYTY_SEQ_TRACE_HASHES=<hex prefix>,...)
+	static inline thread_local uint64_t s_exec_sequence = 0;
+	static inline thread_local uint32_t s_exec_queue    = 0;
+	[[nodiscard]] static bool SeqTraceOn() {
+		static const bool on = [] {
+			const char* value = std::getenv("KYTY_SEQ_TRACE");
+			return value != nullptr && value[0] == '1';
+		}();
+		return on;
+	}
+	[[nodiscard]] static bool SeqTraceMarked(uint64_t hash) {
+		static const std::vector<std::string> prefixes = [] {
+			std::vector<std::string> list;
+			const char*              value = std::getenv("KYTY_SEQ_TRACE_HASHES");
+			std::string              all   = value != nullptr ? value : "";
+			size_t                   start = 0;
+			while (start < all.size()) {
+				const auto end = all.find(',', start);
+				list.push_back(all.substr(start, end == std::string::npos ? std::string::npos : end - start));
+				if (end == std::string::npos) break;
+				start = end + 1;
+			}
+			return list;
+		}();
+		if (prefixes.empty()) return false;
+		char text[17];
+		std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(hash));
+		for (const auto& prefix: prefixes) {
+			if (!prefix.empty() && std::string_view(text).starts_with(prefix)) return true;
+		}
+		return false;
+	}
+
+private:
 	ExecuteCause m_execute_cause  = ExecuteCause::Other;
 	bool         m_ahead_present  = false;
 	bool         m_ahead_dispatch = false;
 	bool         m_ahead_taken    = false;
+	bool         m_prewalks_published = false;   // KYTY_AHEAD_HEAP_WALK: walks published for this operation
+	[[nodiscard]] static bool TakePrewalkSlot(ResolvedDraw& slot) noexcept;
 	bool         m_ahead_table    = false;
 	uint32_t     m_revalidations  = 0;
 	uint64_t     m_resolve_frames = 0;

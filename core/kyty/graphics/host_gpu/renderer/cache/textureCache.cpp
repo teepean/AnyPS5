@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 
 #include "common/alignment.h"
+#include "common/timer.h"
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
@@ -2242,7 +2243,7 @@ void TextureCache::DiscardParkedImages(uint64_t address, uint64_t size) {
 	std::erase_if(m_parked_images, [&](const std::pair<ImageId, uint64_t>& parked) KYTY_REQUIRES(m_lock) {
 		const auto& data = m_slot_images[parked.first].info.data;
 		const bool  discard =
-		    size == 0 ? tick - std::min(tick, parked.second) > ParkedImageTicks
+		    size == 0 ? (tick - std::min(tick, parked.second)) / TickStep > ParkedImageTicks
 		              : data.address < address + size && address < data.End();
 		if (discard) {
 			DiscardParkedImage(parked.first);
@@ -3414,21 +3415,21 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 	return true;
 }
 
-uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
+LaneTicks TextureCache::WriteBackTicks(uint64_t address, uint64_t size) {
+	LaneTicks ticks;
 	if (!m_readback_storage_images) {
-		return 0;
+		return ticks;
 	}
 	const auto begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
 	const auto end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
-	uint64_t   tick  = 0;
 
 	Common::ScopedLock write_back_lock {m_write_back_mutex};
 	for (const auto& write_back: m_write_backs) {
 		if (write_back->range.address < end && begin < write_back->range.End()) {
-			tick = std::max(tick, write_back->tick);
+			ticks.Add(write_back->tick);
 		}
 	}
-	return tick;
+	return ticks;
 }
 
 void TextureCache::ProtectPendingImageWriteBacks(uint64_t address, uint64_t size) {
@@ -3761,7 +3762,58 @@ void TextureCache::MapMemory(uint64_t address, uint64_t size) {
 	}
 }
 
+// yotei/debug-markers KYTY_TEX_GC_TOUCH=1: images the collector never frees (unregistered, depth, small render targets)
+// move to the LRU tail when inspected instead of staying at its head and being rescanned on every frame
+namespace {
+bool TexGcTouchKeptOn() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_TEX_GC_TOUCH");
+		return value != nullptr && value[0] == '1';
+	}();
+	return on;
+}
+std::atomic<uint64_t> g_tex_gc_scanned {0}, g_tex_gc_ns {0}, g_tex_gc_runs {0};
+// why inspected LRU entries were not freed: 0 gone, 1 kept (unregistered/depth), 2 pinned, 3 small render target,
+// 4 too young to download, 5 stencil, 6 download failed, 7 freed, 8 left after the deletion budget ran out
+std::array<std::atomic<uint64_t>, 9> g_tex_gc_why {};
+// KYTY_TEX_GC_TOUCH=2: also touch images skipped as stencil or failed downloads (never freed while unpressured)
+int TexGcTouchLevel() {
+	static const int level = [] {
+		const char* value = std::getenv("KYTY_TEX_GC_TOUCH");
+		return value != nullptr ? std::atoi(value) : 0;
+	}();
+	return level;
+}
+// KYTY_TEX_GC_CAP=N: collect at most N LRU candidates first; collect all only when the deletion budget remains
+size_t TexGcCap() {
+	static const size_t cap = [] {
+		const char* value = std::getenv("KYTY_TEX_GC_CAP");
+		return value != nullptr ? static_cast<size_t>(std::strtoull(value, nullptr, 10)) : size_t {0};
+	}();
+	return cap;
+}
+}
+
+std::string TakeTextureGcCounts(uint64_t frames) {
+	const auto per = [&](uint64_t v) { return frames != 0 ? static_cast<double>(v) / static_cast<double>(frames) : 0.0; };
+	std::array<double, 9> why {};
+	for (size_t i = 0; i < why.size(); i++) why[i] = per(g_tex_gc_why[i].exchange(0));
+	return fmt::format("texture GC per frame: {:.2f} ms over {:.1f} runs, {:.0f} LRU entries inspected "
+	                   "(gone {:.0f} kept {:.0f} pinned {:.0f} small-rt {:.0f} young {:.0f} stencil {:.0f} "
+	                   "dl-failed {:.0f} freed {:.1f} left {:.0f})",
+	                   per(g_tex_gc_ns.exchange(0)) / 1e6, per(g_tex_gc_runs.exchange(0)), per(g_tex_gc_scanned.exchange(0)),
+	                   why[0], why[1], why[2], why[3], why[4], why[5], why[6], why[7], why[8]);
+}
+
 void TextureCache::RunGarbageCollector() {
+	const auto gc_begin = Common::SteadyNs();
+	struct GcTimer {
+		uint64_t begin;
+		~GcTimer() {
+			g_tex_gc_ns.fetch_add(static_cast<uint64_t>(Common::SteadyNs() - begin), std::memory_order_relaxed);
+			g_tex_gc_runs.fetch_add(1, std::memory_order_relaxed);
+		}
+	} gc_timer {gc_begin};
 	Common::ScopedLock lock {m_lock};
 	const uint64_t   tick = m_gc_tick++;
 	DiscardParkedImages(0, 0);
@@ -3785,28 +3837,65 @@ void TextureCache::RunGarbageCollector() {
 		}
 		age = std::min(age, tick);
 		std::vector<ImageId> candidates;
-		m_lru_cache.ForEachItemBelow(tick - age, [&](ImageId id) { candidates.push_back(id); });
-		for (const auto id: candidates) {
+		const size_t cap = TexGcCap();
+		bool         capped = false;
+		if (cap != 0) {
+			m_lru_cache.ForEachItemBelow(tick - age, [&](ImageId id) {
+				candidates.push_back(id);
+				return capped = candidates.size() >= cap;
+			});
+		} else {
+			m_lru_cache.ForEachItemBelow(tick - age, [&](ImageId id) { candidates.push_back(id); });
+		}
+		const bool touch_kept    = TexGcTouchKeptOn();
+		const bool touch_stalled = TexGcTouchLevel() >= 2;
+		const auto why = [](size_t reason) { g_tex_gc_why[reason].fetch_add(1, std::memory_order_relaxed); };
+		for (size_t pass = 0; pass < 2; pass++) {
+		g_tex_gc_scanned.fetch_add(candidates.size(), std::memory_order_relaxed);
+		for (size_t index = 0; index < candidates.size(); index++) {
+			const auto id = candidates[index];
 			if (deletions == 0) {
+				g_tex_gc_why[8].fetch_add(candidates.size() - index, std::memory_order_relaxed);
 				break;
 			}
 			auto owner = m_slot_images.try_get(id);
-			if (owner == nullptr || !owner->registered || owner->depth_id) {
+			if (owner == nullptr) {
+				why(0);
+				continue;
+			}
+			if (!owner->registered || owner->depth_id) {
+				why(1);
+				if (touch_kept) TouchImage(*owner);
 				continue;
 			}
 			if (owner->heap_refs.load(std::memory_order_relaxed) != 0u || owner->table_pins != 0) {
+				why(2);
 				TouchImage(*owner);
 				continue;
 			}
 			if (owner->usage.render_target && owner->info.extent.width <= 1024 &&
 			    owner->info.extent.height <= 1024) {
+				why(3);
+				if (touch_kept) TouchImage(*owner);
 				continue;
 			}
-			if (owner->SafeToDownload() &&
-			    ((!pressured && owner->lru_tick + GcDownloadAge > tick) || owner->info.HasStencil() ||
-			     !DownloadImageMemory(id))) {
-				continue;
+			if (owner->SafeToDownload()) {
+				if (!pressured && owner->lru_tick + GcDownloadAge > tick) {
+					why(4);
+					continue;
+				}
+				if (owner->info.HasStencil()) {
+					why(5);
+					if (touch_stalled) TouchImage(*owner);
+					continue;
+				}
+				if (!DownloadImageMemory(id)) {
+					why(6);
+					if (touch_stalled) TouchImage(*owner);
+					continue;
+				}
 			}
+			why(7);
 			--deletions;
 			FreeImage(id);
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureEvictions);
@@ -3818,6 +3907,14 @@ void TextureCache::RunGarbageCollector() {
 				deletions >>= 1;
 				pressured = false;
 			}
+		}
+		if (!capped || deletions == 0) {
+			break;
+		}
+		// the capped head did not use the deletion budget: fall back to the full candidate list
+		candidates.clear();
+		capped = false;
+		m_lru_cache.ForEachItemBelow(tick - age, [&](ImageId id) { candidates.push_back(id); });
 		}
 	};
 	collect(false);

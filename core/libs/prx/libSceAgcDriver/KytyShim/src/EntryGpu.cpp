@@ -1,3 +1,7 @@
+#include <unistd.h>
+#include <sys/syscall.h>
+#include <sys/prctl.h>
+#include <execinfo.h>
 #include "prx/libSceAgcDriver/KytyShim/src/EntryApi.hpp"
 #include "prx/libSceAgcDriver/KytyShim/src/EntryPure.hpp"
 #include "prx/libSceAgcDriver/KytyShim/src/Replay.hpp"
@@ -7,6 +11,8 @@
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "graphics/host_gpu/pageManager.h"
+#include "kernel/memory.h"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libc/include/RunReport.hpp"
 #include "prx/libc/include/Shutdown.hpp"
@@ -336,8 +342,40 @@ std::uint32_t* AcquireFlipSlot() {
     }
 }
 
+// KYTY_QUEUE_TRACE=<hex queue>: the submitting thread and its call stack, once per distinct stack, for that queue's
+// submissions (to find the game's submit site)
+void TraceSubmitSite(std::uint32_t queue) {
+    static const int traced = [] {
+        const char* text = std::getenv("KYTY_QUEUE_TRACE");
+        return text != nullptr && text[0] != '\0' ? static_cast<int>(std::strtol(text, nullptr, 16)) : -1;
+    }();
+    if (traced < 0 || static_cast<int>(queue) != traced) return;
+    void* frames[16] = {};
+    const int count = backtrace(frames, 16);
+    std::uint64_t key = 0;
+    for (int i = 0; i < count; ++i) key = key * 0x9e3779b97f4a7c15ull + reinterpret_cast<std::uint64_t>(frames[i]);
+    static std::mutex mutex;
+    static std::vector<std::uint64_t> seen;
+    {
+        std::lock_guard lock(mutex);
+        if (std::find(seen.begin(), seen.end(), key) != seen.end() || seen.size() >= 64) return;
+        seen.push_back(key);
+    }
+    char name[32] = {};
+    prctl(PR_GET_NAME, name, 0, 0, 0);
+    std::string line;
+    for (int i = 0; i < count; ++i) {
+        char part[24];
+        std::snprintf(part, sizeof(part), " %p", frames[i]);
+        line += part;
+    }
+    std::fprintf(stderr, "[kyty-queuetrace] submit site of queue 0x%02x: thread \"%s\" (tid %ld) stack%s\n", queue, name,
+                 static_cast<long>(syscall(SYS_gettid)), line.c_str());
+}
+
 void SubmitWords(Libs::Graphics::GuestGpu& gpu, std::span<const std::uint32_t> commands, std::uint32_t queue) {
     if (commands.empty()) return;
+    TraceSubmitSite(queue);
     if (queue == 0) gpu.Submit(commands);
     else gpu.SubmitCompute(queue, commands);
 }
@@ -653,9 +691,21 @@ extern "C" void* AgcDriverStaticTable_nid_postfix() {
     return reinterpret_cast<void*>(KytyShim::Entry::FsTableAddress);
 }
 
+// yotei/debug-markers KYTY_AGC_PREOPEN=1 (E1-lite): before libSceAgc writes packets into a guest command buffer, run
+// the write-fault path for each host-protected page here, so the write itself takes no SIGSEGV
 extern "C" void AgcDriverPrepareCommandWrite_nid_no_patch(std::uint64_t address, std::size_t bytes) {
-    static_cast<void>(address);
-    static_cast<void>(bytes);
+    static const bool on = [] {
+        const char* value = std::getenv("KYTY_AGC_PREOPEN");
+        return value != nullptr && value[0] == '1';
+    }();
+    if (!on || bytes == 0) return;
+    const auto first = address & ~std::uint64_t {0xfff};
+    const auto last  = (address + bytes - 1u) & ~std::uint64_t {0xfff};
+    for (auto page = first; page <= last; page += 0x1000u) {
+        if (GuestArena::GuestArenaMayBeHostProtected_nid_no_patch(page, 0x1000u)) {
+            (void)Libs::LibKernel::Memory::HandleGpuFault(Libs::Graphics::PageFaultAccess::Write, page);
+        }
+    }
 }
 
 extern "C" void AgcDriverNoteCommandSegment_nid_no_patch(std::uint64_t address, std::size_t bytes) {

@@ -43,6 +43,9 @@
 
 namespace Libs::Graphics {
 
+// yotei/debug-markers: execute-side GetProgram time per shader hash since the last call (KYTY_PROGRAM_TIMES=1)
+[[nodiscard]] std::string TakeExecuteProgramTimes(uint64_t frames);
+
 struct KYTY_CAPABILITY("programs lock") ProgramSpinLock {
 	std::atomic_flag flag;
 };
@@ -69,6 +72,7 @@ enum class StaleRead : uint8_t {
 	GpuWrite,
 	Strict,
 	AroundGpuWrite,
+	ImageHeap,   // KYTY_AHEAD_IMAGE_HEAP: a replayed heap request returned something else than its prediction
 	Count
 };
 
@@ -106,6 +110,7 @@ public:
 	[[nodiscard]] bool         Failed() const { return m_failed; }
 	[[nodiscard]] AheadRefusal Refusal() const { return m_refusal; }
 	[[nodiscard]] StaleRead    Stale() const { return m_stale; }
+	void                       MarkStale(StaleRead why) const { m_stale = why; }
 	[[nodiscard]] bool MayHaveReadGpuWrites() const { return m_gpu_written; }
 	[[nodiscard]] bool ReadAroundGpuWrites() const { return m_around; }
 	void               NoteAroundLoads(std::span<uint64_t> addresses);
@@ -193,6 +198,17 @@ private:
 #endif
 };
 
+// KYTY_AHEAD_IMAGE_HEAP: one image heap request the resolve thread materialized with a prediction, replayed by Execute
+struct AheadHeapAcquisition {
+	bool                                               list = false;
+	ShaderRecompiler::IR::ImageHeapRequest             request;
+	ShaderRecompiler::IR::ImageResource                root;
+	const void*                                        owner    = nullptr;
+	uint32_t                                           resource = 0;
+	std::vector<ShaderRecompiler::IR::DescriptorValue> values;
+	ShaderRecompiler::IR::ImageHeapPrediction          predicted;
+};
+
 struct ProgramResolution {
 	static constexpr uint32_t MaxStages = 4;
 
@@ -200,13 +216,27 @@ struct ProgramResolution {
 	std::array<ShaderRecompiler::IR::ResourceSpecialization, MaxStages> specializations;
 	std::array<const ShaderRecompiler::IR::ResourcePlan*, MaxStages>    plans {};
 	GuestReadLog                                                        reads;
+	std::vector<AheadHeapAcquisition>                                   heap;
 	uint32_t                                                            stages = 0;
 	bool                                                                refreshed_words = false;
+#if defined(ANYPS5_KYTY)
+	// KYTY_AHEAD_HEAP_WALK: the stages the resolve thread only walked (image-heap programs; SrtWalker.h PrewalkedSrt).
+	// prewalk_mode: the operation is executed as not prepared, its walks published to the execute thread's
+	// MaterializeResources after `reads` revalidated
+	std::array<ShaderRecompiler::IR::PrewalkedSrt, MaxStages>           prewalks;
+	uint32_t                                                            prewalk_count = 0;
+	bool                                                                prewalk_mode  = false;
+#endif
 
 	void Reset() {
 		reads.Clear();
+		heap.clear();
 		stages          = 0;
 		refreshed_words = false;
+#if defined(ANYPS5_KYTY)
+		prewalk_count = 0;
+		prewalk_mode  = false;
+#endif
 	}
 #if defined(ANYPS5_KYTY)
 	[[nodiscard]] bool Revalidate(bool gpu_flat_loads = false,
@@ -358,6 +388,8 @@ struct ShaderModule {
 	uint32_t                                     spirv_words = 0;
 	std::shared_ptr<const ShaderModule>          plain;
 	bool                                         guest_traversal = false;
+	// yotei/debug-markers (KYTY_GRAPHICS_TRANSLATED, graphicsTranslated.h): the VkShaderModule is a translation
+	bool                                         translated = false;
 	const ShaderRecompiler::IR::ResourcePlan*    plan = nullptr;
 #if defined(ANYPS5_KYTY)
 	mutable bool                                 pipeline_requested = false;
@@ -448,6 +480,9 @@ public:
 		bool                    uses_image_heap       = false;
 		bool                    use_noted             = false;
 		bool                    native_bindings       = false;
+		// yotei/debug-markers (KYTY_GRAPHICS_TRANSLATED): a stage module is a translation, so the layout has the
+		// 256-byte push range (GraphicsTranslated::Push at byte 128); other pipelines keep 128 and their driver cache
+		bool                    translated_push       = false;
 	};
 
 	void GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state);
@@ -925,6 +960,8 @@ void AppendNativeRayTracingKey(ShaderType stage, std::vector<uint32_t>& key, boo
 
 std::string PipelineCacheTitleId();
 std::filesystem::path ShaderStorePath();
+// KYTY_SHADER_DIAG (shaders.cpp): SPIR-V dump of the listed shader hashes
+void DumpShaderDiagSpirv(uint64_t hash, std::span<const uint32_t> spirv, const char* kind);
 ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics);
 
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,

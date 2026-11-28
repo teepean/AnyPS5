@@ -10,6 +10,11 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
+#include <cstdio>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -188,6 +193,74 @@ thread_local std::array<WalkerPageAnswer, 4> t_page_answers;
 #if defined(ANYPS5_KYTY)
 thread_local bool                  t_walker_around = false;
 thread_local std::vector<uint64_t> t_around_loads;
+// KYTY_MAT_REFUSE_SITES=1: the first guest address each refused ahead walk faulted on (kind 'p' per-load read refused,
+// 's' signal-handled direct load, 'n' walker returned no end); top lines every 10 s as [kyty-refuse]
+thread_local uint64_t t_fault_address = 0;
+thread_local char     t_fault_kind    = 0;
+void NoteFault(uint64_t address, char kind) {
+	if (t_fault_kind == 0) {
+		t_fault_address = address;
+		t_fault_kind    = kind;
+	}
+}
+bool RefuseSitesOn() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_MAT_REFUSE_SITES");
+		return v != nullptr && v[0] == '1';
+	}();
+	return on;
+}
+struct RefuseSite {
+	uint64_t count = 0;
+	uint64_t hash  = 0;
+	char     kind  = 0;
+	uint64_t first = 0;
+};
+std::mutex                                  g_refuse_mutex;
+std::unordered_map<uint64_t, RefuseSite>    g_refuse_lines;   // 64-byte line -> site
+std::unordered_map<uint64_t, uint64_t>      g_refuse_pages;   // 4 KiB page -> count
+uint64_t                                    g_refuse_total = 0;
+uint64_t                                    g_refuse_walks = 0;
+std::chrono::steady_clock::time_point       g_refuse_last  = std::chrono::steady_clock::now();
+void NoteWalk(const ResourcePlan& plan, bool refused) {
+	std::lock_guard lock(g_refuse_mutex);
+	g_refuse_walks++;
+	if (refused) {
+		g_refuse_total++;
+		const auto line = t_fault_address & ~uint64_t {63};
+		auto&      site = g_refuse_lines[line];
+		if (site.count++ == 0) {
+			site.hash  = plan.shader_hash;
+			site.kind  = t_fault_kind != 0 ? t_fault_kind : '?';
+			site.first = t_fault_address;
+		}
+		g_refuse_pages[t_fault_address & ~uint64_t {4095}]++;
+	}
+	const auto now = std::chrono::steady_clock::now();
+	if (now - g_refuse_last < std::chrono::seconds(10)) return;
+	g_refuse_last = now;
+	std::vector<std::pair<uint64_t, RefuseSite>> lines(g_refuse_lines.begin(), g_refuse_lines.end());
+	std::ranges::sort(lines, [](const auto& a, const auto& b) { return a.second.count > b.second.count; });
+	std::vector<std::pair<uint64_t, uint64_t>> pages(g_refuse_pages.begin(), g_refuse_pages.end());
+	std::ranges::sort(pages, [](const auto& a, const auto& b) { return a.second > b.second; });
+	std::fprintf(stderr, "[kyty-refuse] 10 s: %llu ahead walks, %llu refused, %zu lines, %zu pages\n",
+	             static_cast<unsigned long long>(g_refuse_walks), static_cast<unsigned long long>(g_refuse_total),
+	             lines.size(), pages.size());
+	for (size_t i = 0; i < std::min<size_t>(lines.size(), 25); i++) {
+		const auto& [line, site] = lines[i];
+		std::fprintf(stderr, "[kyty-refuse]   line 0x%016llx x%llu kind %c first 0x%llx shader 0x%016llx\n",
+		             static_cast<unsigned long long>(line), static_cast<unsigned long long>(site.count), site.kind,
+		             static_cast<unsigned long long>(site.first), static_cast<unsigned long long>(site.hash));
+	}
+	for (size_t i = 0; i < std::min<size_t>(pages.size(), 10); i++) {
+		std::fprintf(stderr, "[kyty-refuse]   page 0x%016llx x%llu\n", static_cast<unsigned long long>(pages[i].first),
+		             static_cast<unsigned long long>(pages[i].second));
+	}
+	g_refuse_lines.clear();
+	g_refuse_pages.clear();
+	g_refuse_total = 0;
+	g_refuse_walks = 0;
+}
 #endif
 
 struct WalkerCachedPage {
@@ -237,6 +310,7 @@ uint64_t KYTY_SYSV_ABI ProbeGuestLoad(uint64_t address, WalkerCachedPage* cache)
 	}
 	if (t_walker_ahead) {
 		t_walker_faulted = true;
+		NoteFault(address, 'p');
 		return uint64_t {1} << 32u;
 	}
 	return 0;
@@ -1883,6 +1957,9 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
 #if defined(ANYPS5_KYTY)
 	t_walker_defer  = t_walker_ahead && runtime.defer_flat_loads;
 	t_walker_around = t_walker_ahead && runtime.note_around_loads;
+	t_fault_kind    = 0;
+	t_fault_address = 0;
+	const bool note_walk = t_walker_ahead && RefuseSitesOn();
 #endif
 	++t_walk;
 	const auto* end = plan.srt_code->getCode<Walker>()(runtime.user_data.data(), flat.data(),
@@ -1894,6 +1971,12 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
 #if defined(ANYPS5_KYTY)
 	t_walker_defer  = false;
 	t_walker_around = false;
+#endif
+#if defined(ANYPS5_KYTY)
+	if (note_walk) {
+		if (end == nullptr) NoteFault(0, 'n');
+		NoteWalk(plan, end == nullptr || t_walker_faulted);
+	}
 #endif
 	if (end == nullptr || t_walker_faulted) return false;
 	const auto* first = scratch.data() + plan.srt_captures / 8u;
@@ -1958,7 +2041,12 @@ bool ValidateWaveUniformValue(const ResourcePlan& program, Value value) {
 uint32_t SrtWalkerAheadLoadLength(uint64_t rip, uint64_t address) {
 	if (!t_walker_ahead || address < GuestMemoryStart) return 0;
 	const auto length = SrtWalkerLoadLength(rip);
-	if (length != 0) t_walker_faulted = true;
+	if (length != 0) {
+		t_walker_faulted = true;
+#if defined(ANYPS5_KYTY)
+		NoteFault(address, 's');
+#endif
+	}
 	return length;
 }
 

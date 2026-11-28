@@ -1,8 +1,10 @@
+#include "graphics/host_gpu/renderer/laneRouting.h"
 #include "graphics/host_gpu/renderer/pipeline/imageHeap.h"
 
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/profiler.h"
+#include "common/timer.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
@@ -12,12 +14,64 @@
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <atomic>
+#include <string>
 #include <bit>
 #include <iterator>
 #include <type_traits>
 #include <xxhash.h>
+#include <fmt/format.h>
 
 namespace Libs::Graphics {
+
+// yotei/debug-markers: CPU time of the image heap's execute-thread work, printed with [kyty-resolve] every 10 s
+namespace {
+struct HeapTimes {
+	std::atomic<uint64_t> acquire_calls {0}, acquire_ns {0};
+	std::atomic<uint64_t> list_calls {0}, list_ns {0}, list_values {0};
+	std::atomic<uint64_t> refresh_calls {0}, refresh_ns {0}, refresh_bytes {0}, refresh_gpu_dirty {0};
+	std::atomic<uint64_t> probes {0}, interns {0}, new_views {0};
+	std::atomic<uint64_t> new_entries {0}, changed_words {0};   // E5 census
+	std::atomic<uint64_t> rebind_calls {0}, rebind_ns {0}, rebind_resolves {0};
+	std::atomic<uint64_t> commit_calls {0}, commit_ns {0};
+};
+HeapTimes g_heap_times;
+struct HeapTimer {
+	std::atomic<uint64_t>& calls;
+	std::atomic<uint64_t>& ns;
+	uint64_t               start = Common::SteadyNs();
+	~HeapTimer() {
+		calls.fetch_add(1, std::memory_order_relaxed);
+		ns.fetch_add(Common::SteadyNs() - start, std::memory_order_relaxed);
+	}
+};
+uint64_t TakeHeap(std::atomic<uint64_t>& value) {
+	return value.exchange(0, std::memory_order_relaxed);
+}
+}
+
+std::string TakeImageHeapTimes(uint64_t frames) {
+	auto&      t   = g_heap_times;
+	const auto per = [&](uint64_t value) { return frames != 0 ? static_cast<double>(value) / static_cast<double>(frames) : 0.0; };
+	const auto ms  = [&](uint64_t ns) { return per(ns) / 1e6; };
+	const auto acquire_calls = TakeHeap(t.acquire_calls), acquire_ns = TakeHeap(t.acquire_ns);
+	const auto list_calls = TakeHeap(t.list_calls), list_ns = TakeHeap(t.list_ns), list_values = TakeHeap(t.list_values);
+	const auto refresh_calls = TakeHeap(t.refresh_calls), refresh_ns = TakeHeap(t.refresh_ns);
+	const auto refresh_bytes = TakeHeap(t.refresh_bytes), refresh_gpu_dirty = TakeHeap(t.refresh_gpu_dirty);
+	const auto probes = TakeHeap(t.probes), interns = TakeHeap(t.interns), new_views = TakeHeap(t.new_views);
+	const auto rebind_calls = TakeHeap(t.rebind_calls), rebind_ns = TakeHeap(t.rebind_ns), rebind_resolves = TakeHeap(t.rebind_resolves);
+	const auto commit_calls = TakeHeap(t.commit_calls), commit_ns = TakeHeap(t.commit_ns);
+	char line[1024];
+	std::snprintf(line, sizeof(line),
+	              "acquire %.2f ms (%.0f calls), of it refresh %.2f ms (%.0f calls, %.0f KiB read, %.0f GPU-dirty), %.0f probes, "
+	              "%.0f new views; lists %.2f ms (%.0f calls, %.0f values); interns %.0f; rebind %.2f ms (%.0f calls, %.0f "
+	              "texture resolves); commit %.2f ms (%.0f calls)",
+	              ms(acquire_ns), per(acquire_calls), ms(refresh_ns), per(refresh_calls), per(refresh_bytes) / 1024.0,
+	              per(refresh_gpu_dirty), per(probes), per(new_views), ms(list_ns), per(list_calls), per(list_values),
+	              per(interns), ms(rebind_ns), per(rebind_calls), per(rebind_resolves), ms(commit_ns), per(commit_calls));
+	return line;
+}
+
 namespace {
 
 namespace IR = ShaderRecompiler::IR;
@@ -139,7 +193,22 @@ ImageHeap::~ImageHeap() {
 }
 
 bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& result) {
+	const bool acquired = AcquireNow(request, result);
+	if (AheadImageHeapOn()) m_predictions.PublishTable(request, acquired, result);
+	return acquired;
+}
+
+bool ImageHeap::Predict(const IR::ImageHeapRequest& request, IR::ImageHeapPrediction& prediction) {
+	return m_predictions.PredictTable(request, prediction);
+}
+
+bool ImageHeap::PredictList(const IR::ImageHeapList& list, IR::ImageHeapPrediction& prediction) {
+	return m_predictions.PredictList(list, prediction);
+}
+
+bool ImageHeap::AcquireNow(const IR::ImageHeapRequest& request, IR::ImageHeapView& result) {
 	KYTY_PROFILER_FUNCTION();
+	const HeapTimer timer {g_heap_times.acquire_calls, g_heap_times.acquire_ns};
 	const auto size = request.size & ~uint64_t {3};
 	if (request.count == 0u || request.step == 0u ||
 	    ((request.base | request.first | request.step) & 3u) != 0u) {
@@ -170,7 +239,7 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 	auto&      views  = (*memory)->views;
 	const auto bytes  = (*memory)->size;
 	const auto probes = Probes(size, request.first, request.step);
-	const auto limit  = request.count < probes ? request.count : UINT64_MAX;
+	const auto limit  = request.count < probes || request.keep_first ? request.count : UINT64_MAX;
 	const auto first = limit == UINT64_MAX ? request.first % request.step : request.first;
 	auto       view  = std::ranges::find_if(views, [&](const auto& candidate) {
 		return candidate->step == request.step && candidate->first == first &&
@@ -190,6 +259,7 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 		UpdateProbes(*created, 0u, bytes);
 		created->dirty_begin = 0;
 		created->dirty_end   = created->slots.size();
+		g_heap_times.new_views.fetch_add(1, std::memory_order_relaxed);
 		view = views.insert(views.end(), std::move(created));
 	} else if (!(*view)->overflowed) {
 		UpdateProbes(**view, (*view)->changed_begin, (*view)->changed_end);
@@ -211,6 +281,37 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 	return true;
 }
 
+// E5 census: what lives in the heap now, and per frame how much of it changes (printed with [kyty-resolve])
+std::string ImageHeap::Census(uint64_t frames) {
+	const auto per = [&](uint64_t v) { return frames != 0 ? static_cast<double>(v) / static_cast<double>(frames) : 0.0; };
+	uint64_t   bytes = 0, views = 0, slots = 0, used_slots = 0, kinds_max = 0;
+	std::array<uint64_t, 6> kinds_hist {};   // 0, 1, 2, 3-4, 5-8, >8
+	std::vector<uint64_t>   sizes;
+	for (const auto& memory: m_memories) {
+		bytes += memory->size;
+		sizes.push_back(memory->size);
+		for (const auto& view: memory->views) {
+			++views;
+			slots += view->slots.size();
+			used_slots += static_cast<uint64_t>(std::ranges::count_if(view->slots, [](uint32_t s) { return s != 0u; }));
+			const auto k = view->kinds.size();
+			kinds_max = std::max<uint64_t>(kinds_max, k);
+			kinds_hist[k == 0 ? 0 : k == 1 ? 1 : k == 2 ? 2 : k <= 4 ? 3 : k <= 8 ? 4 : 5]++;
+		}
+	}
+	std::ranges::sort(sizes, std::greater<>());
+	std::string top;
+	for (size_t i = 0; i < std::min<size_t>(sizes.size(), 5); i++) top += fmt::format("{}{} KiB", i ? ", " : "", sizes[i] / 1024);
+	const auto new_entries   = g_heap_times.new_entries.exchange(0, std::memory_order_relaxed);
+	const auto changed_words = g_heap_times.changed_words.exchange(0, std::memory_order_relaxed);
+	return fmt::format("tables {} ({:.2f} MiB; largest {}), views {} with {} slots ({} non-empty), kinds per view "
+	                   "0/1/2/3-4/5-8/>8: {}/{}/{}/{}/{}/{} (max {}), live entries {}, lists {}; per frame: new entries "
+	                   "{:.1f}, table words changed {:.0f}",
+	                   m_memories.size(), static_cast<double>(bytes) / 1048576.0, top, views, slots, used_slots,
+	                   kinds_hist[0], kinds_hist[1], kinds_hist[2], kinds_hist[3], kinds_hist[4], kinds_hist[5], kinds_max,
+	                   m_index.size(), m_lists.size(), per(new_entries), per(changed_words));
+}
+
 uint32_t ImageHeap::Profile(const IR::ImageResource& root, bool table) {
 	for (uint32_t profile = 0; profile < m_profiles.size(); ++profile) {
 		if (m_table_profiles[profile] == table && m_profiles[profile] == root) return profile;
@@ -221,7 +322,15 @@ uint32_t ImageHeap::Profile(const IR::ImageResource& root, bool table) {
 }
 
 bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& result) {
+	const bool acquired = AcquireListNow(list, result);
+	if (AheadImageHeapOn()) m_predictions.PublishList(list, acquired, result);
+	return acquired;
+}
+
+bool ImageHeap::AcquireListNow(const IR::ImageHeapList& list, IR::ImageHeapView& result) {
 	KYTY_PROFILER_FUNCTION();
+	const HeapTimer timer {g_heap_times.list_calls, g_heap_times.list_ns};
+	g_heap_times.list_values.fetch_add(list.values.size(), std::memory_order_relaxed);
 	if (list.root == nullptr) {
 		return false;
 	}
@@ -255,7 +364,7 @@ bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& re
 	for (size_t value = 0; value < m_scratch.size(); ++value) Assign(held, value + 1u, m_scratch[value]);
 	if (held.buffer == nullptr || slots * sizeof(uint32_t) > held.buffer->Size()) {
 		if (held.buffer != nullptr && m_context.GetCommandScheduler().Active()) {
-			m_context.GetCommandScheduler().DeferOperation([buffer = std::move(held.buffer)] {});
+			m_context.GetCommandScheduler().DeferHostOperation([buffer = std::move(held.buffer)] {});
 		}
 		held.buffer = SlotBuffer(m_context, (slots - 1u) * sizeof(uint32_t));
 		Widen(held.dirty_begin, held.dirty_end, 0u, slots);
@@ -270,7 +379,9 @@ bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& re
 }
 
 bool ImageHeap::Refresh(Memory& memory) {
+	const HeapTimer timer {g_heap_times.refresh_calls, g_heap_times.refresh_ns};
 	const bool gpu_dirty = m_context.GetBufferCache().HasGpuDirtyBytes(memory.base, memory.size);
+	if (gpu_dirty) g_heap_times.refresh_gpu_dirty.fetch_add(1, std::memory_order_relaxed);
 	const auto pages     = memory.dirty_pages.size();
 	m_runs.clear();
 	{
@@ -289,6 +400,7 @@ bool ImageHeap::Refresh(Memory& memory) {
 		const auto [address, end] = PageRange(memory.base, memory.size, m_runs[run].first,
 		                                      m_runs[run].second);
 		m_scratch.resize((end - address) / 4u);
+		g_heap_times.refresh_bytes.fetch_add(end - address, std::memory_order_relaxed);
 		if (!LibKernel::Memory::TryReadBufferBacking(address, m_scratch.data(), end - address)) {
 			std::scoped_lock lock {m_mutex};
 			for (; run < m_runs.size(); ++run) {
@@ -303,6 +415,7 @@ bool ImageHeap::Refresh(Memory& memory) {
 		while (first < last && words[first] == m_scratch[first]) ++first;
 		while (first < last && words[last - 1u] == m_scratch[last - 1u]) --last;
 		if (first == last) continue;
+		g_heap_times.changed_words.fetch_add(last - first, std::memory_order_relaxed);
 		std::copy(m_scratch.begin() + first, m_scratch.begin() + last, words.begin() + first);
 		const auto offset = address - memory.base;
 		for (auto& view: memory.views) {
@@ -334,7 +447,66 @@ void ImageHeap::Unwatch(const Memory& memory) {
 	    [&](size_t begin, size_t end) { Watch<false>(memory, begin, end); });
 }
 
+namespace {
+
+bool HeapFaultPrecheckOn() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_HEAP_FAULT_PRECHECK");
+		return value != nullptr && value[0] == '1';
+	}();
+	return on;
+}
+
+std::atomic<uint64_t> g_precheck_calls {0}, g_precheck_skipped {0};
+
+}
+
+// KYTY_HEAP_FAULT_PRECHECK: [kyty-heap-precheck] counts, taken with the census line
+std::string TakeHeapPrecheckCounts(uint64_t frames) {
+	const auto calls   = g_precheck_calls.exchange(0, std::memory_order_relaxed);
+	const auto skipped = g_precheck_skipped.exchange(0, std::memory_order_relaxed);
+	const auto per     = [&](uint64_t v) { return frames != 0 ? static_cast<double>(v) / static_cast<double>(frames) : 0.0; };
+	return fmt::format("write-fault invalidations {:.0f} per frame, {:.0f} skipped the lock (outside every heap table)",
+	                   per(calls), per(skipped));
+}
+
+void ImageHeap::PublishRanges() {
+	const auto count = std::min(m_memories.size(), MaxPublishedRanges + 1u);
+	m_range_sequence.fetch_add(1, std::memory_order_acq_rel);
+	std::atomic_thread_fence(std::memory_order_release);
+	for (size_t i = 0; i < std::min(count, MaxPublishedRanges); ++i) {
+		const auto& memory = *m_memories[i];
+		const auto  origin = Common::AlignDown(memory.base, TRACKER_PAGE_SIZE);
+		m_ranges[i * 2].store(origin, std::memory_order_relaxed);
+		m_ranges[i * 2 + 1].store(origin + memory.dirty_pages.size() * TRACKER_PAGE_SIZE, std::memory_order_relaxed);
+	}
+	m_range_count.store(static_cast<uint32_t>(count), std::memory_order_relaxed);
+	m_range_sequence.fetch_add(1, std::memory_order_release);
+}
+
+bool ImageHeap::MayWatch(uint64_t address, uint64_t size) const {
+	const auto before = m_range_sequence.load(std::memory_order_acquire);
+	if ((before & 1u) != 0) return true;
+	const auto count = m_range_count.load(std::memory_order_relaxed);
+	if (count > MaxPublishedRanges) return true;
+	bool hit = false;
+	for (uint32_t i = 0; i < count && !hit; ++i) {
+		const auto begin = m_ranges[i * 2].load(std::memory_order_relaxed);
+		const auto end   = m_ranges[i * 2 + 1].load(std::memory_order_relaxed);
+		hit              = address < end && address + size > begin;
+	}
+	std::atomic_thread_fence(std::memory_order_acquire);
+	return hit || m_range_sequence.load(std::memory_order_relaxed) != before;
+}
+
 bool ImageHeap::InvalidateMemory(uint64_t address, uint64_t size) {
+	if (HeapFaultPrecheckOn()) {
+		g_precheck_calls.fetch_add(1, std::memory_order_relaxed);
+		if (!MayWatch(address, size)) {
+			g_precheck_skipped.fetch_add(1, std::memory_order_relaxed);
+			return false;
+		}
+	}
 	std::scoped_lock lock {m_mutex};
 	bool             watched = false;
 	for (auto& memory: m_memories) {
@@ -359,6 +531,7 @@ void ImageHeap::UpdateProbes(View& view, uint64_t begin, uint64_t end) {
 }
 
 void ImageHeap::UpdateProbe(View& view, uint64_t probe) {
+	g_heap_times.probes.fetch_add(1, std::memory_order_relaxed);
 	const auto& profile = m_profiles[view.profile];
 	const auto& words   = view.memory.words;
 	const auto  offset  = static_cast<uint32_t>((view.first + probe * view.step) / 4u);
@@ -437,9 +610,11 @@ void ImageHeap::Upload(CommandBuffer& buffer, const std::vector<uint32_t>& slots
 }
 
 uint32_t ImageHeap::Intern(View& view, uint32_t kind, const Key& key) {
+	g_heap_times.interns.fetch_add(1, std::memory_order_relaxed);
 	const bool table           = m_table_profiles[view.profile];
 	auto [found, inserted] = m_index.try_emplace(key, 0u);
 	if (inserted) {
+		g_heap_times.new_entries.fetch_add(1, std::memory_order_relaxed);
 		const auto index = Allocate(table);
 		if (index == 0u) {
 			m_index.erase(found);
@@ -484,8 +659,9 @@ void ImageHeap::Retire() {
 	const auto released = [&](uint32_t index) { return m_elements[index].refs == 0u; };
 	std::erase_if(m_held, released);
 	std::erase_if(m_dcc, released);
-	const auto tick = m_context.GetCommandScheduler().CurrentTick();
-	for (const auto index: m_released) m_retired.emplace_back(tick, index);
+	// KYTY_LANES: the heap is shared by all lanes, a released slot is free once every lane's work is done
+	const auto ticks = m_context.GetCommandScheduler().RecordedTicks();
+	for (const auto index: m_released) m_retired.emplace_back(ticks, index);
 	m_released.clear();
 }
 
@@ -609,6 +785,7 @@ void ImageHeap::Resize(Memory& memory, uint64_t base, uint64_t size) {
 		                           Common::AlignDown(base, TRACKER_PAGE_SIZE)) /
 		                              TRACKER_PAGE_SIZE,
 		                          uint8_t {1});
+		PublishRanges();
 	}
 	memory.words.resize(size / 4u);
 	std::erase_if(memory.dead, [&](const auto& word) { return word.first >= size / 4u; });
@@ -626,7 +803,7 @@ void ImageHeap::Resize(Memory& memory, uint64_t base, uint64_t size) {
 		view->dirty_begin = std::min(view->dirty_begin, view->dirty_end);
 		if (view->slots.size() * sizeof(uint32_t) > view->buffer->Size()) {
 			if (scheduler.Active()) {
-				scheduler.DeferOperation([buffer = std::move(view->buffer)] {});
+				scheduler.DeferHostOperation([buffer = std::move(view->buffer)] {});
 			}
 			view->buffer = SlotBuffer(m_context, size);
 			Widen(view->dirty_begin, view->dirty_end, 0u, view->slots.size());
@@ -638,6 +815,7 @@ void ImageHeap::Resize(Memory& memory, uint64_t base, uint64_t size) {
 
 void ImageHeap::Rebind(RenderExecutor& executor) {
 	KYTY_PROFILER_FUNCTION();
+	const HeapTimer timer {g_heap_times.rebind_calls, g_heap_times.rebind_ns};
 	auto& textures = m_context.GetTextureCache();
 	TakeChanges();
 	std::erase_if(m_changes, [&](const Image::HeapChange& change) {
@@ -654,6 +832,7 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 	});
 	bool stale = ForEachChanged([&](uint32_t index) { Mark(index, State::Stale); });
 	const auto resolve = [&](const Element& element) {
+		g_heap_times.rebind_resolves.fetch_add(1, std::memory_order_relaxed);
 		const auto& profile = m_profiles[element.key.profile];
 		if (m_table_profiles[element.key.profile]) {
 			return executor.ResolveTexture(IR::ImageTableHeapResource(profile, element.key.value),
@@ -721,6 +900,7 @@ void ImageHeap::WriteDescriptors() {
 void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
                        vk::PipelineLayout layout) {
 	KYTY_PROFILER_FUNCTION();
+	const HeapTimer timer {g_heap_times.commit_calls, g_heap_times.commit_ns};
 	for (auto* list: m_active_lists) {
 		Upload(buffer, list->slots, *list->buffer, list->dirty_begin, list->dirty_end);
 	}
@@ -769,6 +949,9 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 	});
 	buffer.Handle().bindDescriptorSets(bind_point, layout, IR::ImageHeapSet, 1, &m_set, 0,
 	                                   nullptr);
+	if (CommandScheduler::CurrentLane() != 0) {
+		LaneRouting::NoteUntracked(LaneRouting::Untracked::ImageHeap);
+	}
 }
 
 void ImageHeap::UnmapMemory(uint64_t address, uint64_t size) {
@@ -789,6 +972,7 @@ void ImageHeap::UnmapMemory(uint64_t address, uint64_t size) {
 		Drop(*memory);
 		return true;
 	});
+	PublishRanges();
 	if (ForEachChanged([&](uint32_t index) { Mark(index, State::Buried); })) Repoint();
 }
 
@@ -802,6 +986,7 @@ void ImageHeap::RunGarbageCollector() {
 		Drop(*memory);
 		return true;
 	});
+	PublishRanges();
 	m_suspend_draw = m_draw;
 }
 
@@ -816,7 +1001,7 @@ void ImageHeap::Drop(Memory& memory) {
 			Release(view->slots[slot]);
 		}
 		if (scheduler.Active()) {
-			scheduler.DeferOperation([buffer = std::move(view->buffer)] {});
+			scheduler.DeferHostOperation([buffer = std::move(view->buffer)] {});
 		}
 	}
 }

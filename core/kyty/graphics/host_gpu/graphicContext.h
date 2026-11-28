@@ -6,6 +6,7 @@
 #include "common/threads.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
+#include <array>
 #include <map>
 #include <mutex>
 #include <span>
@@ -53,6 +54,8 @@ struct GraphicContext {
 	bool                               pipeline_cache_lookup_enabled          = false;
 #if defined(ANYPS5_KYTY)
 	bool                               pipeline_library_enabled               = false;
+	// KYTY_SHADER_DIAG=<hash,...>: VK_KHR_pipeline_executable_properties for driver statistics of those shaders
+	bool                               pipeline_executable_info_enabled       = false;
 	bool                               pipeline_cache_persistent              = true;
 #endif
 	bool                                      mesh_shader_enabled                   = false;
@@ -70,6 +73,26 @@ struct GraphicContext {
 	vk::Queue                          queue        = nullptr;
 	vk::Queue                          readback_queue  = nullptr;
 	uint32_t                           readback_family = static_cast<uint32_t>(-1);
+	// KYTY_LANES (async overlap): queues of a compute-only family, one per routed guest queue (scheduler lanes
+	// 1..count). Resources are then shared concurrently by all families in use (SharingFamilies).
+	static constexpr uint32_t          MaxComputeQueues = 7;
+	uint32_t                           compute_family      = static_cast<uint32_t>(-1);
+	uint32_t                           compute_queue_count = 0;
+	std::array<vk::Queue, MaxComputeQueues>     compute_queues {};
+	std::array<Common::Mutex, MaxComputeQueues> compute_queue_mutexes;
+
+	struct QueueFamilies {
+		std::array<uint32_t, 3> families {};
+		uint32_t                count = 0;
+	};
+	// the queue families that use resources: graphics, the readback family and the compute family
+	[[nodiscard]] QueueFamilies SharingFamilies() const {
+		QueueFamilies result;
+		result.families[result.count++] = queue_family;
+		if (readback_family != static_cast<uint32_t>(-1)) result.families[result.count++] = readback_family;
+		if (compute_family != static_cast<uint32_t>(-1)) result.families[result.count++] = compute_family;
+		return result;
+	}
 
 	[[nodiscard]] const vk::PhysicalDeviceProperties& GetPhysicalDeviceProperties() const {
 		return physical_device_properties;

@@ -1,4 +1,5 @@
 #include "common/assert.h"
+#include "graphics/host_gpu/renderer/pipeline/graphicsTranslated.h"
 #include "common/common.h"
 #if defined(ANYPS5_KYTY)
 #include "common/logging/log.h"
@@ -31,6 +32,9 @@
 #if defined(ANYPS5_KYTY)
 #include <cstdlib>
 #include <optional>
+#include <filesystem>
+#include <cstdio>
+#include <vector>
 #endif
 #include <fmt/format.h>
 #include <span>
@@ -250,8 +254,10 @@ static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pip
 	if (!pipeline.uses_push_descriptors && !pipeline.native_bindings) {
 		DescriptorHeap::RegisterLayout(pipeline.descriptor_set_layout, bindings);
 	}
+	// yotei/debug-markers (KYTY_GRAPHICS_TRANSLATED): 256 bytes when a stage is a translation (its data at byte 128)
 	const vk::PushConstantRange push_constants {pipeline.push_stages, 0,
-	                                            ShaderRecompiler::IR::NativePushConstantSize};
+	                                            pipeline.translated_push ? GraphicsTranslated::PushConstantSize()
+	                                                                     : ShaderRecompiler::IR::NativePushConstantSize};
 	const std::array set_layouts {pipeline.descriptor_set_layout, graphics.image_heap_layout};
 
 	vk::PipelineLayoutCreateInfo pipeline_layout_info {};
@@ -404,6 +410,7 @@ public:
 				AddLayoutBindings(descriptor_bindings, stage->info, native_stage, native_bindings);
 				uses_image_heap |= stage->info.info.uses_image_heap;
 				push_stages |= native_stage;
+				translated_push |= stage->translated;
 			}
 		}
 
@@ -464,6 +471,7 @@ public:
 
 	void ApplyLayout(PipelineCache::Pipeline& pipeline) {
 		pipeline.push_stages = push_stages;
+		pipeline.translated_push = translated_push;
 		pipeline.uses_image_heap |= uses_image_heap;
 		CreateLayouts(m_graphics, pipeline, descriptor_bindings);
 	}
@@ -571,6 +579,7 @@ public:
 	std::vector<vk::DescriptorSetLayoutBinding> descriptor_bindings;
 	vk::ShaderStageFlags                        push_stages;
 	bool                                        uses_image_heap = false;
+	bool                                        translated_push = false;
 	vk::PipelineDepthStencilStateCreateInfo     depth_stencil_info {};
 	std::vector<vk::DynamicState>               dynamic_states;
 	vk::PipelineDynamicStateCreateInfo          dynamic_state {};
@@ -788,6 +797,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 			AddLayoutBindings(descriptor_bindings, stage->info, native_stage, pipeline.native_bindings);
 			pipeline.uses_image_heap |= stage->info.info.uses_image_heap;
 			pipeline.push_stages |= native_stage;
+			pipeline.translated_push |= stage->translated;
 		}
 	}
 	CreateLayouts(graphics, pipeline, descriptor_bindings);
@@ -874,6 +884,76 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 
 #endif
 
+// KYTY_SHADER_DIAG=<hex hash>[,<hex hash>...]: driver statistics (registers, spills, shared memory, ...) of the
+// compute pipelines of those shaders, logged once per pipeline ("[kyty-diag]"); needs
+// VK_KHR_pipeline_executable_properties (enabled at device creation when the variable is set)
+static bool ShaderDiagWanted(uint64_t hash) {
+	static const std::vector<uint64_t> hashes = [] {
+		std::vector<uint64_t> list;
+		const char*           value = std::getenv("KYTY_SHADER_DIAG");
+		for (const char* p = value; p != nullptr && *p != '\0';) {
+			char*      end    = nullptr;
+			const auto parsed = std::strtoull(p, &end, 16);
+			if (end == p) break;
+			list.push_back(parsed);
+			p = *end == ',' ? end + 1 : end;
+		}
+		return list;
+	}();
+	return std::find(hashes.begin(), hashes.end(), hash) != hashes.end();
+}
+
+// KYTY_SHADER_DIAG: the SPIR-V of those shaders as <KYTY_SHADER_DIAG_DIR or _ShaderDiag>/<hash>-<kind>-<n>.spv
+void DumpShaderDiagSpirv(uint64_t hash, std::span<const uint32_t> spirv, const char* kind) {
+	if (spirv.empty() || !ShaderDiagWanted(hash)) {
+		return;
+	}
+	static std::atomic<uint32_t> serial {0};
+	const char*                  dir  = std::getenv("KYTY_SHADER_DIAG_DIR");
+	const std::filesystem::path  base = dir != nullptr && *dir != '\0' ? dir : "_ShaderDiag";
+	std::error_code              error;
+	std::filesystem::create_directories(base, error);
+	const auto path = base / fmt::format("{:016x}-{}-{}.spv", hash, kind, serial.fetch_add(1));
+	if (FILE* file = std::fopen(path.string().c_str(), "wb"); file != nullptr) {
+		std::fwrite(spirv.data(), sizeof(uint32_t), spirv.size(), file);
+		std::fclose(file);
+		Log::WriteToConsoleAndLog(fmt::format("[kyty-diag] cs 0x{:016x} SPIR-V ({} words) -> {}\n", hash, spirv.size(),
+		                                      path.string()));
+	}
+}
+
+static void LogPipelineStatistics(GraphicContext& graphics, vk::Pipeline pipeline, uint64_t hash, uint32_t wave_size,
+                                  uint32_t spirv_words) {
+	const vk::PipelineInfoKHR info {.pipeline = pipeline};
+	uint32_t                  count = 0;
+	if (graphics.device.getPipelineExecutablePropertiesKHR(&info, &count, nullptr) != vk::Result::eSuccess) {
+		return;
+	}
+	std::vector<vk::PipelineExecutablePropertiesKHR> executables(count);
+	(void)graphics.device.getPipelineExecutablePropertiesKHR(&info, &count, executables.data());
+	for (uint32_t i = 0; i < count; i++) {
+		const vk::PipelineExecutableInfoKHR executable {.pipeline = pipeline, .executableIndex = i};
+		uint32_t                            stat_count = 0;
+		(void)graphics.device.getPipelineExecutableStatisticsKHR(&executable, &stat_count, nullptr);
+		std::vector<vk::PipelineExecutableStatisticKHR> stats(stat_count);
+		(void)graphics.device.getPipelineExecutableStatisticsKHR(&executable, &stat_count, stats.data());
+		std::string line = fmt::format("[kyty-diag] cs 0x{:016x} wave{} spirv_words={} executable {} \"{}\" subgroup {}:",
+		                               hash, wave_size, spirv_words, i, executables[i].name.data(),
+		                               executables[i].subgroupSize);
+		for (const auto& stat: stats) {
+			line += fmt::format(" {}=", stat.name.data());
+			switch (stat.format) {
+				case vk::PipelineExecutableStatisticFormatKHR::eBool32: line += stat.value.b32 ? "true" : "false"; break;
+				case vk::PipelineExecutableStatisticFormatKHR::eInt64: line += std::to_string(stat.value.i64); break;
+				case vk::PipelineExecutableStatisticFormatKHR::eUint64: line += std::to_string(stat.value.u64); break;
+				case vk::PipelineExecutableStatisticFormatKHR::eFloat64: line += fmt::format("{:.3f}", stat.value.f64); break;
+				default: line += "?"; break;
+			}
+		}
+		Log::WriteToConsoleAndLog(line + "\n");
+	}
+}
+
 vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                                  const ShaderModule& module, vk::PipelineCache driver_cache,
                                  bool lookup, std::chrono::nanoseconds* driver_time) {
@@ -902,6 +982,13 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
 	}
 	if (lookup) {
 		info.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired;
+	}
+	const bool diag = graphics.pipeline_executable_info_enabled && ShaderDiagWanted(module.info.shader_hash);
+	if (diag) {
+		info.flags |= vk::PipelineCreateFlagBits::eCaptureStatisticsKHR;
+		// a cached pipeline has no statistics: compile it
+		info.flags &= ~vk::PipelineCreateFlags(vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired);
+		driver_cache = nullptr;
 	}
 	info.stage  = comp_shader_stage_info;
 	info.layout = pipeline.pipeline_layout;
@@ -933,6 +1020,10 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
 	}
 	if (driver_time != nullptr) {
 		*driver_time = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed);
+	}
+	if (diag && result == vk::Result::eSuccess) {
+		LogPipelineStatistics(graphics, pipeline.pipeline, module.info.shader_hash, module.info.wave_size,
+		                      module.spirv_words);
 	}
 #if defined(ANYPS5_KYTY)
 	if (log_ms && std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() >= *log_ms) {

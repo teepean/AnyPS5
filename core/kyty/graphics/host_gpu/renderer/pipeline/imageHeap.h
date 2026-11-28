@@ -2,10 +2,15 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_IMAGEHEAP_H_
 
 #include "common/common.h"
+#include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/renderer/image/image.h"
+#include "graphics/host_gpu/renderer/pipeline/imageHeapPredictions.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 
+#include <array>
+#include <atomic>
 #include <deque>
+#include <string>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -13,6 +18,10 @@
 #include <vector>
 
 namespace Libs::Graphics {
+
+// yotei/debug-markers: the image heap's execute-thread CPU time since the last call, per frame
+[[nodiscard]] std::string TakeImageHeapTimes(uint64_t frames);
+[[nodiscard]] std::string TakeHeapPrecheckCounts(uint64_t frames);
 
 class Buffer;
 class CommandBuffer;
@@ -34,11 +43,16 @@ public:
 	             ShaderRecompiler::IR::ImageHeapView&          result) override;
 	bool AcquireList(const ShaderRecompiler::IR::ImageHeapList& list,
 	                 ShaderRecompiler::IR::ImageHeapView&       result) override;
+	bool Predict(const ShaderRecompiler::IR::ImageHeapRequest& request,
+	             ShaderRecompiler::IR::ImageHeapPrediction&    prediction) override;
+	bool PredictList(const ShaderRecompiler::IR::ImageHeapList& list,
+	                 ShaderRecompiler::IR::ImageHeapPrediction& prediction) override;
 	void Rebind(RenderExecutor& executor);
 	void Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point, vk::PipelineLayout layout);
 	bool InvalidateMemory(uint64_t address, uint64_t size);
 	void UnmapMemory(uint64_t address, uint64_t size);
 	void RunGarbageCollector();
+	[[nodiscard]] std::string Census(uint64_t frames);
 
 private:
 	using DescriptorValue = ShaderRecompiler::IR::DescriptorValue;
@@ -64,6 +78,11 @@ private:
 			return std::hash<const void*> {}(key.owner) ^ (size_t {key.resource} * 0x9e3779b97f4a7c15ull);
 		}
 	};
+
+	bool AcquireNow(const ShaderRecompiler::IR::ImageHeapRequest& request,
+	                ShaderRecompiler::IR::ImageHeapView&          result);
+	bool AcquireListNow(const ShaderRecompiler::IR::ImageHeapList& list,
+	                    ShaderRecompiler::IR::ImageHeapView&       result);
 
 	enum class State : uint8_t { Live, Stale, Buried };
 
@@ -162,6 +181,15 @@ private:
 	RenderContext&                       m_context;
 	PageManager&                         m_page_manager;
 	std::mutex                           m_mutex;
+	// KYTY_HEAP_FAULT_PRECHECK: the heap memories' page ranges, published under m_mutex with a sequence counter, so a
+	// write fault outside every heap table skips m_mutex (execute holds it through Refresh's mprotects)
+	static constexpr size_t                    MaxPublishedRanges = 64;
+	std::atomic<uint32_t>                      m_range_sequence {0};
+	std::atomic<uint32_t>                      m_range_count {0};
+	std::array<std::atomic<uint64_t>, MaxPublishedRanges * 2> m_ranges {};
+	void PublishRanges();
+	[[nodiscard]] bool MayWatch(uint64_t address, uint64_t size) const;
+	ImageHeapPredictions                 m_predictions;
 	std::vector<std::unique_ptr<Memory>> m_memories;
 	std::vector<std::unique_ptr<Memory>>           m_list_memories;
 	std::unordered_map<ListKey, List, ListKeyHash> m_lists;
@@ -183,7 +211,7 @@ private:
 	std::vector<uint32_t>                             m_dcc;
 	std::vector<std::pair<uint64_t, ImageId>>         m_away;
 	uint64_t                                          m_held_serial = 0;
-	std::deque<std::pair<uint64_t, uint32_t>>         m_retired;
+	std::deque<std::pair<LaneTicks, uint32_t>>        m_retired;   // released slots and the lanes' ticks they wait for
 	std::vector<std::pair<size_t, size_t>>            m_runs;
 	std::vector<uint32_t>                             m_scratch;
 	std::vector<Image::HeapChange>                    m_changes;

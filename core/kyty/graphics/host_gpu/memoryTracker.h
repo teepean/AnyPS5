@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/regionManager.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -22,6 +23,7 @@ namespace Libs::Graphics {
 class MemoryTracker final {
 public:
 	explicit MemoryTracker(PageManager& page_manager);
+	[[nodiscard]] PageManager& Pages() noexcept { return m_page_manager; }
 	~MemoryTracker();
 
 	KYTY_CLASS_NO_COPY(MemoryTracker);
@@ -202,6 +204,7 @@ public:
 		m_segment_blocks.Forget(vaddr, size);
 	}
 	[[nodiscard]] bool IsCommandBlock(uint64_t vaddr) const noexcept { return m_command_blocks.Contains(vaddr); }
+	[[nodiscard]] const CommandBlocks& Commands() const noexcept { return m_command_blocks; }
 	[[nodiscard]] bool IsSegmentBlock(uint64_t vaddr) const noexcept { return m_segment_blocks.Contains(vaddr); }
 
 	[[nodiscard]] bool TakeKeptPages() {
@@ -343,17 +346,38 @@ public:
 		}
 	}
 
+	// KYTY_KEEP_BUSY_COMMANDS=1: see RegionManager::t_keep_only
+	struct KeepOnlyScope {
+		explicit KeepOnlyScope(const CommandBlocks* blocks, uint32_t sync) {
+			static const bool on = [] {
+				const char* value = std::getenv("KYTY_KEEP_BUSY_COMMANDS");
+				return value != nullptr && value[0] == '1';
+			}();
+			if (on && (sync & 0x80000000u) != 0) RegionManager::t_keep_only = blocks;
+		}
+		~KeepOnlyScope() { RegionManager::t_keep_only = nullptr; }
+		KeepOnlyScope(const KeepOnlyScope&)            = delete;
+		KeepOnlyScope& operator=(const KeepOnlyScope&) = delete;
+	};
+
 	template <typename RangeFunc, typename UploadFunc>
 	void ForEachUploadRange(uint64_t vaddr, uint64_t size, bool is_written, RangeFunc&& range_func,
 	                        UploadFunc&& upload_func, uint32_t device_sync = 0) {
 		static_assert(std::is_nothrow_invocable_v<RangeFunc&, uint64_t, uint64_t>);
 		static_assert(std::is_nothrow_invocable_v<UploadFunc&>);
+		const size_t cmd_kind = is_written ? 2 : device_sync == 0 ? 0 : (device_sync & 0x80000000u) != 0 ? 0 : 1;
+		auto counted = [&](uint64_t address, uint64_t run) noexcept {
+			if (m_command_blocks.Contains(address)) s_command_uploads[cmd_kind].fetch_add(run, std::memory_order_relaxed);
+			range_func(address, run);
+		};
 		if (is_written) {
 			s_written_uploads.fetch_add(1, std::memory_order_relaxed);
-			UploadWritten(vaddr, size, range_func, upload_func);
+			UploadWritten(vaddr, size, counted, upload_func);
 			return;
 		}
 		const bool defer = DeferProtections();
+		RegionManager::s_busy_stats[device_sync != 0 ? 5 : 6].fetch_add(1, std::memory_order_relaxed);
+		const KeepOnlyScope keep_only(&m_command_blocks, device_sync);
 		Iterate<true>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 			if (!manager->IsModifiedUnlocked<DirtySource::Cpu>(offset, bytes)) {
 				return;
@@ -364,7 +388,7 @@ public:
 				DeferScope deferred(defer, manager);
 				if (manager->ConsumeCpuDirtyRangesKeepingBusy(
 				        std::span(&range, 1), device_sync,
-				        [&](size_t, uint64_t address, uint64_t run) noexcept { range_func(address, run); },
+				        [&](size_t, uint64_t address, uint64_t run) noexcept { counted(address, run); },
 				        deferred.Sink())) {
 					m_kept_pages.store(true, std::memory_order_relaxed);
 				}
@@ -372,7 +396,7 @@ public:
 			}
 			Common::ScopedLock lock(manager->lock);
 			DeferScope         deferred(defer, manager);
-			manager->ForEachModifiedRange<DirtySource::Cpu, true>(offset, bytes, range_func, deferred.Sink());
+			manager->ForEachModifiedRange<DirtySource::Cpu, true>(offset, bytes, counted, deferred.Sink());
 		});
 		upload_func();
 		ApplyDeferredProtections();
@@ -385,6 +409,8 @@ public:
 		static_assert(std::is_nothrow_invocable_v<RangeFunc&, size_t, uint64_t, uint64_t>);
 		static_assert(std::is_nothrow_invocable_v<UploadFunc&>);
 		const bool defer = DeferProtections();
+		RegionManager::s_busy_stats[device_sync != 0 ? 5 : 6].fetch_add(1, std::memory_order_relaxed);
+		const KeepOnlyScope keep_only(&m_command_blocks, device_sync);
 		struct Piece {
 			uint64_t region;
 			uint64_t offset;
@@ -420,6 +446,10 @@ public:
 				Common::ScopedLock lock(manager->lock);
 				DeferScope       deferred(defer, manager);
 				const auto piece_func = [&](size_t piece, uint64_t address, uint64_t bytes) noexcept {
+					if (m_command_blocks.Contains(address)) {
+						s_command_uploads[device_sync == 0 || (device_sync & 0x80000000u) != 0 ? 3 : 4].fetch_add(
+						    bytes, std::memory_order_relaxed);
+					}
 					range_func(pieces[first + piece].range, address, bytes);
 				};
 				const std::span<const std::pair<uint64_t, uint64_t>> region_ranges(offsets);
@@ -496,6 +526,18 @@ private:
 	static constexpr uint32_t WrittenUploadPasses = 4;
 
 	inline static std::atomic<uint64_t> s_written_uploads {0};
+	// bytes of command-block pages uploaded (and so cleaned / re-protected): 0 buffer sync, 1 buffer sync in a device-address
+	// pass, 2 buffer written by the GPU, 3 span sync, 4 span sync in a device-address pass
+	inline static std::array<std::atomic<uint64_t>, 5> s_command_uploads {};
+
+public:
+	[[nodiscard]] static std::array<uint64_t, 5> TakeCommandUploads() noexcept {
+		std::array<uint64_t, 5> out {};
+		for (size_t i = 0; i < out.size(); i++) out[i] = s_command_uploads[i].exchange(0, std::memory_order_relaxed);
+		return out;
+	}
+
+private:
 	inline static std::atomic<uint64_t> s_written_again {0};
 	inline static std::atomic<uint64_t> s_written_locked {0};
 

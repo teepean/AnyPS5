@@ -3,6 +3,8 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/runtimeSwitches.h"
+#include "common/timer.h"
+#include "kernel/memory.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/shader/recompiler/BufferFormat.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
@@ -348,9 +350,62 @@ bool CanReadIndexedSelector(const ShaderBufferResource& material, uint32_t offse
 	           uint64_t {UINT32_MAX} + 1u;
 }
 
+// yotei/debug-markers: KYTY_MAT_PROFILE_HASH state (see MaterializeResources)
+struct MatProfile {
+	bool                    on = false;
+	std::array<uint64_t, 8> t {};
+	uint64_t                indirect_ns = 0;   // reading the indirect dispatch arguments (part of "fill")
+	uint64_t                readback_start = 0;   // ExecuteSyncReadbackNsTotal at the start
+	uint64_t                call           = 0;   // profiled calls on this thread (diagnostic log window)
+};
+thread_local MatProfile t_mat_profile;
+
+// yotei/debug-markers (KYTY_LAZY_INDIRECT_COUNTS=1): the indirect dispatch arguments are read only when a workgroup
+// count is needed. They are often written by the GPU just before (a synchronous readback, e.g. Update Oct Maps:
+// ~750 us per frame), and an image heap table bounded by the workgroup count takes the whole table instead.
+bool LazyIndirectCountsOn() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_LAZY_INDIRECT_COUNTS");
+		return value != nullptr && value[0] == '1';
+	}();
+	return on;
+}
+struct LazyIndirectCounts {
+	uint64_t                address = 0;   // 0: nothing deferred
+	bool                    read    = false;
+	bool                    ok      = false;
+	std::array<uint32_t, 3> counts {};
+};
+thread_local LazyIndirectCounts t_lazy_counts;
+
+bool EvaluateIndirectCountImpl(const ResourcePlan& program, const DescriptorSource::IndirectDescriptor& indirect,
+                               const SrtRuntime& runtime, uint32_t& count);
 bool EvaluateIndirectCount(const ResourcePlan& program, const DescriptorSource::IndirectDescriptor& indirect,
                            const SrtRuntime& runtime, uint32_t& count) {
+	const bool ok = EvaluateIndirectCountImpl(program, indirect, runtime, count);
+	if (t_mat_profile.on && t_mat_profile.call >= 600 && t_mat_profile.call < 616) {
+		std::fprintf(stderr, "[kyty-matprof] 0x%016llx call %llu count axis %u -> %s %u (runtime counts %zu, lazy %d)\n",
+		             static_cast<unsigned long long>(program.shader_hash), static_cast<unsigned long long>(t_mat_profile.call),
+		             indirect.workgroup_axis, ok ? "ok" : "FAILED", ok ? count : 0u, runtime.workgroup_counts.size(),
+		             t_lazy_counts.address != 0u ? 1 : 0);
+	}
+	return ok;
+}
+
+bool EvaluateIndirectCountImpl(const ResourcePlan& program, const DescriptorSource::IndirectDescriptor& indirect,
+                               const SrtRuntime& runtime, uint32_t& count) {
 	if (indirect.workgroup_axis != UINT32_MAX) {
+		// an indirect dispatch's runtime counts are a zero-filled placeholder: with a deferred read, read it now
+		if (t_lazy_counts.address != 0u && indirect.workgroup_axis < 3u) {
+			auto& lazy = t_lazy_counts;
+			if (!lazy.read) {
+				lazy.read = true;
+				lazy.ok   = ReadTable(lazy.address, sizeof(lazy.counts), 0u, runtime, lazy.counts);
+			}
+			if (!lazy.ok) return false;
+			count = std::ranges::find(lazy.counts, 0u) != lazy.counts.end() ? 0u : lazy.counts[indirect.workgroup_axis];
+			return true;
+		}
 		if (runtime.workgroup_counts.size() != 3u || indirect.workgroup_axis >= 3u) return false;
 		count = std::ranges::find(runtime.workgroup_counts, 0u) != runtime.workgroup_counts.end()
 		    ? 0u : runtime.workgroup_counts[indirect.workgroup_axis];
@@ -921,11 +976,24 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			const auto child_count = pointer != nullptr ? pointer->count : 1u;
 			uint64_t domain = indirect.table_maximum ? uint64_t {*indirect.table_maximum} + 1u
 			                                       : uint64_t {1} << 32u;
-			if (!indirect.key_count.IsEmpty()) {
+			// KYTY_LAZY_INDIRECT_COUNTS: a sampled image heap table bounded only by a workgroup count takes the whole
+			// table, so the count (indirect arguments the GPU may still be writing) is not read; the bound is applied
+			// below if the heap does not take the table
+			bool heap_unbounded = false;
+			if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Image>) {
+				const auto& image = program.info.images[resource_index];
+				heap_unbounded    = LazyIndirectCountsOn() && t_lazy_counts.address != 0u &&
+				                 indirect.workgroup_axis != UINT32_MAX && !indirect.key_count.IsEmpty() &&
+				                 dword_count == 8u && pointer == nullptr && runtime.image_heap != nullptr &&
+				                 image.resource_class == ImageResourceClass::Sampled && image.mip_mode != ImageMipMode::Dynamic;
+			}
+			const auto bound_domain = [&](uint64_t& bounded) {
 				uint32_t key_count = 0u;
 				if (!EvaluateIndirectCount(program, indirect, runtime, key_count)) return false;
-				domain = std::min(domain, uint64_t {key_count});
-			}
+				bounded = std::min(bounded, uint64_t {key_count});
+				return true;
+			};
+			if (!indirect.key_count.IsEmpty() && !heap_unbounded && !bound_domain(domain)) return false;
 			if (indexed_pointer &&
 			    (!indirect.table_maximum || table.Type() != 0u || table.SwizzleEnabled() || table.AddTid() ||
 			     table.OutOfBounds() != 0u || (table_base & 3u) != 0u || (table.Stride() & 3u) != 0u ||
@@ -943,19 +1011,44 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 				first = ((indirect.table_maximum ? indirect.table_offset : indirect.table_offset % step) &
 				         ~uint64_t {3}) + (indirect.table_immediate & ~3u);
 			if (!indirect.table_maximum) domain /= step;
-			const auto count = table_size >= first + 4u
+			auto count = table_size >= first + 4u
 			    ? std::min((table_size - first - 4u) / step + 1u, domain)
 			    : 0u;
 			descriptors[resource_index] = {.dword_count = dword_count};
 			if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Image>) {
 				const auto& image = program.info.images[resource_index];
 				ImageHeapView view;
-				if (image_heap && runtime.image_heap != nullptr &&
-				    image.resource_class == ImageResourceClass::Sampled &&
-				    image.mip_mode != ImageMipMode::Dynamic &&
-				    runtime.image_heap->Acquire({table_base, table_size, step, first, count, &image},
-				                                view)) {
+				const bool heap_eligible = image_heap && runtime.image_heap != nullptr &&
+				                           image.resource_class == ImageResourceClass::Sampled &&
+				                           image.mip_mode != ImageMipMode::Dynamic;
+				const bool heap_taken = heap_eligible &&
+				    runtime.image_heap->Acquire({.base       = table_base,
+				                                 .size       = table_size,
+				                                 .step       = step,
+				                                 .first      = first,
+				                                 .count      = count,
+				                                 .root       = &image,
+				                                 .keep_first = heap_unbounded},
+				                                view);
+				if (t_mat_profile.on) {
+					// yotei/debug-markers: what the profiled program's image tables do (KYTY_MAT_PROFILE_HASH), once per
+					// 512 calls
+					if (t_mat_profile.call >= 600 && t_mat_profile.call < 616) {
+						std::fprintf(stderr,
+						             "[kyty-matprof] 0x%016llx image %u table 0x%llx size %llu step %llu first %llu count %llu "
+						             "heap %s%s, kinds %zu, unbounded %d, dword_count %u, pointer %d\n",
+						             static_cast<unsigned long long>(program.shader_hash), resource_index,
+						             static_cast<unsigned long long>(table_base), static_cast<unsigned long long>(table_size),
+						             static_cast<unsigned long long>(step), static_cast<unsigned long long>(first),
+						             static_cast<unsigned long long>(count), heap_eligible ? "eligible" : "not eligible",
+						             heap_taken ? " taken" : (heap_eligible ? " refused" : ""), heap_taken ? view.kinds.size() : 0u,
+						             heap_unbounded ? 1 : 0, dword_count, pointer != nullptr ? 1 : 0);
+					}
+				}
+				if (heap_taken) {
 					snapshot.specialization_reads.emplace_back(table_base, table_size);
+					if (snapshot.heap_bases.size() <= resource_index) snapshot.heap_bases.resize(resource_index + 1u, 0u);
+					snapshot.heap_bases[resource_index] = table_base;
 					if (view.kinds.empty()) return true;
 					auto root = root_resource;
 					root.indirect_root = resource_index;
@@ -970,6 +1063,13 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 					}
 					return true;
 				}
+			}
+			if (heap_unbounded) {
+				// the heap did not take the whole table: bound it by the workgroup count as without the switch
+				uint64_t bounded = indirect.table_maximum ? uint64_t {*indirect.table_maximum} + 1u : uint64_t {1} << 32u;
+				if (!bound_domain(bounded)) return false;
+				if (!indirect.table_maximum) bounded /= step;
+				count = table_size >= first + 4u ? std::min((table_size - first - 4u) / step + 1u, bounded) : 0u;
 			}
 #if defined(ANYPS5_KYTY)
 			if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Image>) {
@@ -2411,11 +2511,152 @@ bool EmptyBuffersServe(const ResourcePlan& program, const ResourceSnapshot& snap
 }
 #endif
 
+// yotei/debug-markers (KYTY_MAT_PROFILE_HASH=<hex>): phase times of MaterializeResources for one shader hash, printed
+// every 10 s as [kyty-matprof]
+
+// KYTY_MAT_PROFILE_HASH=<hex>[,<hex>...] (up to 8)
+const std::array<uint64_t, 8>& MatProfileHashes() {
+	static const std::array<uint64_t, 8> hashes = [] {
+		std::array<uint64_t, 8> list {};
+		const char*             value = std::getenv("KYTY_MAT_PROFILE_HASH");
+		for (size_t i = 0; value != nullptr && *value != '\0' && i < list.size(); i++) {
+			char* end = nullptr;
+			list[i]   = std::strtoull(value, &end, 16);
+			value     = (end != nullptr && *end == ',') ? end + 1 : nullptr;
+		}
+		return list;
+	}();
+	return hashes;
+}
+bool MatProfiled(uint64_t hash) {
+	const auto& list = MatProfileHashes();
+	return list[0] != 0 && std::ranges::find(list, hash) != list.end();
+}
+void MatMark(size_t phase) {
+	if (t_mat_profile.on) t_mat_profile.t[phase] = Common::SteadyNs();
+}
+void MatProfileDone(const ResourcePlan& program, const ResourceSnapshot& snapshot, size_t deferred) {
+	if (!t_mat_profile.on) return;
+	t_mat_profile.on = false;
+	struct Sums {
+		std::array<uint64_t, 7> sums {};
+		uint64_t calls = 0, last = 0, buffers = 0, images = 0, samplers = 0, tables = 0, srt = 0, indirect = 0, readback = 0;
+	};
+	static std::array<Sums, 8> all {};
+	const auto&                list  = MatProfileHashes();
+	auto&                      entry = all[static_cast<size_t>(std::ranges::find(list, program.shader_hash) - list.begin()) % all.size()];
+	auto& sums = entry.sums;
+	auto& calls = entry.calls;
+	auto& last = entry.last;
+	auto& buffers = entry.buffers;
+	auto& images = entry.images;
+	auto& samplers = entry.samplers;
+	auto& tables = entry.tables;
+	auto& srt = entry.srt;
+	auto& indirect = entry.indirect;
+	auto& readback = entry.readback;
+	indirect += t_mat_profile.indirect_ns;
+	t_mat_profile.indirect_ns = 0;
+	readback += Libs::LibKernel::Memory::ExecuteSyncReadbackNsTotal() - t_mat_profile.readback_start;
+	auto&                          t     = t_mat_profile.t;
+	for (size_t i = 0; i + 1 < t.size(); i++) sums[i] += t[i + 1] >= t[i] ? t[i + 1] - t[i] : 0;
+	calls++;
+	buffers += snapshot.buffers.size();
+	images += snapshot.images.size();
+	samplers += snapshot.samplers.size();
+	tables += deferred;
+	srt += snapshot.flattened_srt.size();
+	const auto now = Common::SteadyNs();
+	if (last == 0) last = now;
+	if (now - last < 10'000'000'000ull) return;
+	last = now;
+	const auto us = [&](size_t i) { return static_cast<double>(sums[i]) / 1e3 / static_cast<double>(calls); };
+	std::fprintf(stderr,
+	             "[kyty-matprof] 0x%016llx: %llu calls, us per call: synchronous readbacks %.1f; walk %.1f, fill %.1f "
+	             "(indirect arguments %.1f), buffers %.1f, images %.1f, samplers "
+	             "%.1f, deferred tables %.1f, specialization %.1f; per call %llu buffers, %llu images, %llu samplers, %llu "
+	             "deferred tables, %llu SRT words\n",
+	             static_cast<unsigned long long>(program.shader_hash), static_cast<unsigned long long>(calls),
+	             static_cast<double>(readback) / 1e3 / static_cast<double>(calls), us(0), us(1),
+	             static_cast<double>(indirect) / 1e3 / static_cast<double>(calls),
+	             us(2), us(3), us(4), us(5), us(6), static_cast<unsigned long long>(buffers / calls),
+	             static_cast<unsigned long long>(images / calls), static_cast<unsigned long long>(samplers / calls),
+	             static_cast<unsigned long long>(tables / calls), static_cast<unsigned long long>(srt / calls));
+	sums  = {};
+	calls = buffers = images = samplers = tables = srt = indirect = readback = 0;
+}
+
+#if defined(ANYPS5_KYTY)
+// KYTY_AHEAD_HEAP_WALK (SrtWalker.h): the walks the current operation may take on this thread
+namespace {
+thread_local std::span<const PrewalkedSrt> t_prewalks;
+std::atomic<uint64_t>                      g_prewalks_taken {0};
+
+const PrewalkedSrt* TakePrewalk(const ResourcePlan& program, const SrtRuntime& runtime) {
+	if (t_prewalks.empty()) return nullptr;
+	for (const auto& walk: t_prewalks) {
+		if (walk.plan != &program || walk.shader_base != runtime.shader_base ||
+		    walk.indirect_args_address != runtime.indirect_args_address ||
+		    walk.user_data.size() != runtime.user_data.size() ||
+		    !std::equal(walk.user_data.begin(), walk.user_data.end(), runtime.user_data.begin())) {
+			continue;
+		}
+		if (walk.scratch.size() != PlanScratch(program).srt_scratch.size()) return nullptr;
+		g_prewalks_taken.fetch_add(1, std::memory_order_relaxed);
+		return &walk;
+	}
+	return nullptr;
+}
+}
+
+void SetPrewalkedSrts(std::span<const PrewalkedSrt> walks) noexcept {
+	t_prewalks = walks;
+}
+
+uint64_t TakePrewalksTaken() noexcept {
+	return g_prewalks_taken.exchange(0, std::memory_order_relaxed);
+}
+
+bool WalkSrtAhead(const ResourcePlan& program, const SrtRuntime& runtime, PrewalkedSrt& out) {
+	if (!program.resource_tracking_complete || program.srt_code == nullptr) return false;
+	const auto uses_workgroup_count = [](const DescriptorSource& source) {
+		return source.indirect_descriptor && source.indirect_descriptor->workgroup_axis != UINT32_MAX;
+	};
+	// as MaterializeResources decides it for the same program and runtime
+	const bool capture_reads = program.capture_specialization_reads || !program.source_reads.empty() ||
+	    (runtime.indirect_args_address != 0u &&
+	     std::ranges::any_of(program.descriptor_sources, uses_workgroup_count));
+	out.reads.assign(program.source_reads.begin(), program.source_reads.end());
+	out.flat.clear();
+	if (!WalkSrt(program, runtime, out.flat, capture_reads ? &out.reads : nullptr)) return false;
+	const auto& scratch = PlanScratch(program).srt_scratch;
+	out.scratch.assign(scratch.begin(), scratch.end());
+	out.plan                  = &program;
+	out.shader_base           = runtime.shader_base;
+	out.indirect_args_address = runtime.indirect_args_address;
+	out.user_data.assign(runtime.user_data.begin(), runtime.user_data.end());
+	return true;
+}
+#endif
+
+// yotei/debug-markers: the source line of the last failure exit inside MaterializeResources (diagnostics).
+thread_local uint32_t t_materialize_fail_line = 0;
+uint32_t TakeMaterializeFailLine() noexcept {
+	return std::exchange(t_materialize_fail_line, 0u);
+}
+
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization) {
+	t_mat_profile.on = MatProfiled(program.shader_hash);
+	if (t_mat_profile.on) {
+		t_mat_profile.readback_start = Libs::LibKernel::Memory::ExecuteSyncReadbackNsTotal();
+		t_mat_profile.call++;
+	}
+	MatMark(0);
 	t_record_blocks.clear();
+	snapshot.heap_bases.clear();
 	for (auto& keys: PlanScratch(program).selector_keys) keys.resolved = false;
-	if (!program.resource_tracking_complete) return false;
+	if (!program.resource_tracking_complete) return (t_materialize_fail_line = __LINE__, false);
 	const auto uses_workgroup_count = [](const DescriptorSource& source) {
 		return source.indirect_descriptor && source.indirect_descriptor->workgroup_axis != UINT32_MAX;
 	};
@@ -2423,24 +2664,42 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	    (runtime.indirect_args_address != 0u &&
 	     std::ranges::any_of(program.descriptor_sources, uses_workgroup_count));
 	auto& reads = snapshot.specialization_reads;
-	reads = program.source_reads;
-	if (!WalkSrt(program, runtime, snapshot.flattened_srt, capture_reads ? &reads : nullptr)) {
-		if (runtime.record_load != nullptr) return false;
-		return SpecializationFail(fmt::format("SRT refresh complete={} reads={} user_data={}",
-		    program.srt_plan_complete, program.srt_reads.size(), runtime.user_data.size()));
+#if defined(ANYPS5_KYTY)
+	if (const auto* walked = TakePrewalk(program, runtime); walked != nullptr) {
+		// KYTY_AHEAD_HEAP_WALK: the resolve thread's walk, its reads revalidated by the caller
+		auto& scratch = PlanScratch(program).srt_scratch;
+		std::copy(walked->scratch.begin(), walked->scratch.end(), scratch.begin());
+		snapshot.flattened_srt.assign(walked->flat.begin(), walked->flat.end());
+		reads.assign(walked->reads.begin(), walked->reads.end());
+	} else
+#endif
+	{
+		reads = program.source_reads;
+		if (!WalkSrt(program, runtime, snapshot.flattened_srt, capture_reads ? &reads : nullptr)) {
+			if (runtime.record_load != nullptr) return (t_materialize_fail_line = __LINE__, false);
+			return SpecializationFail(fmt::format("SRT refresh complete={} reads={} user_data={}",
+			    program.srt_plan_complete, program.srt_reads.size(), runtime.user_data.size()));
+		}
 	}
 	snapshot.flattened_srt.insert(snapshot.flattened_srt.end(), runtime.call_words.begin(),
 	                              runtime.call_words.end());
 	SrtReadCapture capture {runtime, reads};
+	MatMark(1);
 	auto observed = capture_reads ? capture.ObservedRuntime() : runtime;
 	std::array<uint32_t, 3> workgroup_counts {};
-	if (runtime.indirect_args_address != 0u) {
+	t_lazy_counts = {};
+	if (runtime.indirect_args_address != 0u && LazyIndirectCountsOn() && (runtime.indirect_args_address & 3u) == 0u) {
+		// read on demand by EvaluateIndirectCount
+		t_lazy_counts.address = runtime.indirect_args_address;
+	} else if (runtime.indirect_args_address != 0u) {
 		for (uint32_t source = 0; source < program.descriptor_sources.size(); ++source) {
 			if (!WalkedActive(program, source) ||
 			    !uses_workgroup_count(program.descriptor_sources[source])) continue;
+			const auto indirect_begin = t_mat_profile.on ? Common::SteadyNs() : 0;
 			if ((runtime.indirect_args_address & 3u) != 0u ||
 			    !ReadTable(runtime.indirect_args_address, sizeof(workgroup_counts), 0u,
-			               observed, workgroup_counts)) return false;
+			               observed, workgroup_counts)) return (t_materialize_fail_line = __LINE__, false);
+			if (t_mat_profile.on) t_mat_profile.indirect_ns += Common::SteadyNs() - indirect_begin;
 			observed.workgroup_counts = workgroup_counts;
 			break;
 		}
@@ -2479,7 +2738,7 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	};
 	const auto evaluate = [&](uint32_t source, DescriptorValue& value) {
 		if (source >= program.descriptor_sources.size()) {
-			return false;
+			return (t_materialize_fail_line = __LINE__, false);
 		}
 		if (WalkedActive(program, source)) {
 			return WalkedDescriptor(program, source, value) ||
@@ -2497,14 +2756,15 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	};
 	snapshot.buffers.resize(program.info.buffers.size());
 	specialization.buffers.assign(program.info.buffers.size(), {});
+	MatMark(2);
 	for (uint32_t i = 0; i < snapshot.buffers.size(); ++i) {
 		const auto base_index =
 		    i < program.info.buffers.size() ? i : specialization.buffers[i].indirect_root;
-		if (base_index >= program.info.buffers.size()) return false;
+		if (base_index >= program.info.buffers.size()) return (t_materialize_fail_line = __LINE__, false);
 		const auto& base = program.info.buffers[base_index];
 		if (i < program.info.buffers.size()) {
 			const auto* source = Source(program, base.source);
-			if (source == nullptr) return false;
+			if (source == nullptr) return (t_materialize_fail_line = __LINE__, false);
 			if (source->indirect_descriptor.has_value()) {
 				snapshot.buffers[i] = {.dword_count = 4u};
 				if (WalkedActive(program, base.source)) {
@@ -2518,7 +2778,7 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 						return resource_failed("buffer", i, base.source, snapshot.buffers.size());
 				}
 			} else if (!evaluate(base.source, snapshot.buffers[i])) {
-				return false;
+				return (t_materialize_fail_line = __LINE__, false);
 			}
 		}
 		auto&                descriptor_value = snapshot.buffers[i];
@@ -2569,6 +2829,7 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 #if defined(ANYPS5_KYTY)
 	std::vector<uint32_t> deferred_tables;
 #endif
+	MatMark(3);
 	for (uint32_t i = 0; i < program.info.images.size(); ++i) {
 		const auto& image = program.info.images[i];
 		specialization.images[i] = {
@@ -2588,7 +2849,7 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		};
 		const auto* source = Source(program, image.source);
 		if (source == nullptr) {
-			return false;
+			return (t_materialize_fail_line = __LINE__, false);
 		}
 		if (source->indirect_descriptor.has_value()) {
 			snapshot.images[i] = {.dword_count = 8u};
@@ -2604,7 +2865,7 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 				if (!WalkedDescriptor(program, indirect.table_source, table) ||
 				    !MaterializeImageTable(program, indirect, table, i, observed, snapshot,
 				                           specialization, previous_tables, table_mappings)) {
-					return false;
+					return (t_materialize_fail_line = __LINE__, false);
 				}
 #endif
 				continue;
@@ -2624,7 +2885,7 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 			}
 		} else {
 			if (!evaluate(image.source, snapshot.images[i])) {
-				return false;
+				return (t_materialize_fail_line = __LINE__, false);
 			}
 			if (!WalkedImageActive(program, i) ||
 			    !ValidImageDescriptor(snapshot.images[i], image.r128)) {
@@ -2634,14 +2895,15 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	}
 	snapshot.samplers.resize(program.info.samplers.size());
 	specialization.samplers.assign(program.info.samplers.size(), {});
+	MatMark(4);
 	for (uint32_t i = 0; i < snapshot.samplers.size(); ++i) {
 		const auto base_index =
 		    i < program.info.samplers.size() ? i : specialization.samplers[i].indirect_root;
-		if (base_index >= program.info.samplers.size()) return false;
+		if (base_index >= program.info.samplers.size()) return (t_materialize_fail_line = __LINE__, false);
 		if (i < program.info.samplers.size()) {
 			auto source = program.info.samplers[i].source;
 			const auto* descriptor = Source(program, source);
-			if (descriptor == nullptr) return false;
+			if (descriptor == nullptr) return (t_materialize_fail_line = __LINE__, false);
 			const auto* indirect = descriptor->indirect_descriptor ? &*descriptor->indirect_descriptor : nullptr;
 			if (indirect != nullptr && indirect->sources.empty()) {
 				snapshot.samplers[i] = {.dword_count = 4u};
@@ -2652,7 +2914,7 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 					return resource_failed("sampler", i, source, snapshot.samplers.size());
 			} else {
 				if (indirect != nullptr) source = indirect->sources[0];
-				if (!evaluate(source, snapshot.samplers[i])) return false;
+				if (!evaluate(source, snapshot.samplers[i])) return (t_materialize_fail_line = __LINE__, false);
 			}
 		}
 		if (program.info.samplers[base_index].gather_lod) {
@@ -2667,22 +2929,33 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		}
 	}
 #if defined(ANYPS5_KYTY)
+	MatMark(5);
 	for (const auto i: deferred_tables) {
 		const auto&     indirect = *Source(program, program.info.images[i].source)->indirect_descriptor;
 		DescriptorValue table;
 		if (!WalkedDescriptor(program, indirect.table_source, table)) {
-			return false;
+			return (t_materialize_fail_line = __LINE__, false);
 		}
 		if (!MaterializeImageTableHeap(program, indirect, table, i, observed, snapshot, specialization) &&
 		    !MaterializeImageTable(program, indirect, table, i, observed, snapshot, specialization,
 		                           previous_tables, table_mappings)) {
-			return false;
+			return (t_materialize_fail_line = __LINE__, false);
 		}
 	}
 #endif
 	FlushRecordBlocks(snapshot.flattened_srt);
 	snapshot.user_data.assign(runtime.user_data.begin(), runtime.user_data.end());
-	return BuildResourceSpecialization(program, snapshot, specialization);
+	MatMark(6);
+	if (t_mat_profile.on && t_mat_profile.call >= 600 && t_mat_profile.call < 616) {
+		std::fprintf(stderr, "[kyty-matprof] 0x%016llx call %llu end: %zu buffers, %zu images (program images %zu), %zu samplers, lazy %d\n",
+		             static_cast<unsigned long long>(program.shader_hash), static_cast<unsigned long long>(t_mat_profile.call),
+		             snapshot.buffers.size(), snapshot.images.size(), program.info.images.size(), snapshot.samplers.size(),
+		             t_lazy_counts.address != 0u ? 1 : 0);
+	}
+	const bool built = BuildResourceSpecialization(program, snapshot, specialization);
+	MatMark(7);
+	MatProfileDone(program, snapshot, deferred_tables.size());
+	return built;
 }
 
 bool SpecializeDirectResources(const ResourcePlan& program, ResourceSnapshot& snapshot,

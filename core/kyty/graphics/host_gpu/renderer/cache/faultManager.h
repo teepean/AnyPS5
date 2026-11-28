@@ -4,6 +4,7 @@
 #include "common/abi.h"
 #include "common/uniqueFunction.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+#include "graphics/host_gpu/renderer/masterSemaphore.h"
 
 #include <array>
 #include <cstdint>
@@ -36,7 +37,7 @@ private:
 
 		Buffer                                download;
 		size_t                                area_size = 0;
-		std::array<uint64_t, MaxPendingFaults> ticks {};
+		std::array<LaneTicks, MaxPendingFaults> ticks {};   // KYTY_LANES: shaders of every lane write the area
 		uint32_t                              current = 0;
 	};
 

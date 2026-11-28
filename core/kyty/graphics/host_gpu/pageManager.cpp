@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cinttypes>
@@ -56,6 +57,22 @@ constexpr uint32_t HOT_IDLE_SECONDS   = 4;
 constexpr uint32_t HOT_PAGE_CAP       = 16384;
 constexpr size_t   HOT_IDLE_PER_SWEEP = 1024;
 constexpr uint64_t HOT_GRANULE_SIZE   = 2 * 1024 * 1024;
+
+uint64_t SpanScanLimit() {
+	static const uint64_t limit = [] {
+		const char* value = std::getenv("KYTY_HOT_SPAN_SCAN_MB");
+		return value != nullptr ? std::strtoull(value, nullptr, 10) * 1024ull * 1024ull : 0ull;
+	}();
+	return limit;
+}
+
+bool ScopedEpochOn() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_HOT_SCOPED_EPOCH");
+		return value != nullptr && value[0] == '1';
+	}();
+	return on;
+}
 constexpr uint64_t HOT_CLUSTER_GAP    = 1024 * 1024;
 
 [[noreturn]] void Fatal(const char* format, ...) {
@@ -79,6 +96,45 @@ void ValidateRange(uint64_t vaddr, uint64_t size) {
 	}
 }
 
+}
+
+namespace {
+thread_local std::vector<PageManager::DeferredRange>* t_relax_sink = nullptr;
+std::atomic<int64_t>                                   g_relax_pending {0};
+// sr64-9f KYTY_RELAX_STATS=1: mprotect calls of the execution thread (PageManager::NoteExecutionThread) vs other
+// threads, by kind, every 10 s as [kyty-protect-threads]
+bool RelaxStatsOn() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_RELAX_STATS");
+		return value != nullptr && value[0] == '1';
+	}();
+	return on;
+}
+thread_local bool                    t_execution_thread = false;
+std::array<std::atomic<uint64_t>, 4> g_exec_protects {}, g_other_protects {};
+std::atomic<int64_t>                 g_protect_stats_last {0};
+void NoteProtectThread(int kind) {
+	(t_execution_thread ? g_exec_protects : g_other_protects)[static_cast<size_t>(kind)].fetch_add(1, std::memory_order_relaxed);
+	const auto now = static_cast<int64_t>(
+	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+	auto last = g_protect_stats_last.load(std::memory_order_relaxed);
+	if (last == 0) {
+		g_protect_stats_last.compare_exchange_strong(last, now);
+		return;
+	}
+	if (now - last < 10'000'000'000ll || !g_protect_stats_last.compare_exchange_strong(last, now)) return;
+	std::fprintf(stderr,
+	             "[kyty-protect-threads] last 10 s: execution thread mprotect read-only %llu, writable %llu, no access %llu; "
+	             "other threads read-only %llu, writable %llu, no access %llu\n",
+	             static_cast<unsigned long long>(g_exec_protects[0].exchange(0)),
+	             static_cast<unsigned long long>(g_exec_protects[1].exchange(0)),
+	             static_cast<unsigned long long>(g_exec_protects[2].exchange(0)),
+	             static_cast<unsigned long long>(g_other_protects[0].exchange(0)),
+	             static_cast<unsigned long long>(g_other_protects[1].exchange(0)),
+	             static_cast<unsigned long long>(g_other_protects[2].exchange(0)));
+	g_exec_protects[3].exchange(0);
+	g_other_protects[3].exchange(0);
+}
 }
 
 struct PageManager::Impl {
@@ -201,6 +257,7 @@ struct PageManager::Impl {
 		                  : mode == Common::VirtualMemory::Mode::NoAccess  ? 2
 		                                                                   : 3;
 		protects[kind].fetch_add(1, std::memory_order_relaxed);
+		if (RelaxStatsOn()) NoteProtectThread(kind);
 		if (!Libs::LibKernel::Memory::ProtectGuestHostMemory(vaddr, size, mode)) {
 			Fatal("address-space protection failed at 0x%016" PRIx64 ", mode=0x%08" PRIx32, vaddr,
 			      static_cast<uint32_t>(mode));
@@ -220,6 +277,8 @@ struct PageManager::Impl {
 			if (range_bytes != 0) {
 				if (track && !is_read && deferred != nullptr) {
 					deferred->push_back({base_addr + range_begin * PAGE_SIZE, range_bytes});
+				} else if (!track && is_read && t_relax_sink != nullptr) {
+					t_relax_sink->push_back({base_addr + range_begin * PAGE_SIZE, range_bytes});
 				} else {
 					Protect(base_addr + range_begin * PAGE_SIZE, range_bytes, perms);
 				}
@@ -299,6 +358,32 @@ struct PageManager::Impl {
 		return false;
 	}
 
+	void ApplyCurrent(uint64_t vaddr, uint64_t size) {
+		ValidateRange(vaddr, size);
+		const auto begin = Common::AlignDown(vaddr, PAGE_SIZE);
+		const auto end   = Common::AlignUp(vaddr + size, PAGE_SIZE);
+		for (auto chunk_begin = begin; chunk_begin < end;) {
+			const auto chunk_end   = std::min(end, Common::AlignUp(chunk_begin + 1, REGION_SIZE));
+			const auto region_base = Common::AlignDown(chunk_begin, REGION_SIZE);
+			if (auto* region = FindRegion(chunk_begin); region != nullptr) {
+				SpinGuard  lock(region->lock);
+				const auto first     = static_cast<size_t>((chunk_begin - region_base) / PAGE_SIZE);
+				const auto last      = static_cast<size_t>((chunk_end - region_base) / PAGE_SIZE);
+				size_t     run_begin = first;
+				auto       run_perms = region->pages[first].Perms();
+				for (size_t page_index = first + 1; page_index <= last; page_index++) {
+					const auto perms = page_index < last ? region->pages[page_index].Perms() : run_perms;
+					if (page_index == last || perms != run_perms) {
+						Protect(region_base + run_begin * PAGE_SIZE, (page_index - run_begin) * PAGE_SIZE, run_perms);
+						run_begin = page_index;
+						run_perms = perms;
+					}
+				}
+			}
+			chunk_begin = chunk_end;
+		}
+	}
+
 	void ReapplyProtection(uint64_t vaddr, uint64_t size) {
 		ValidateRange(vaddr, size);
 		const auto begin = Common::AlignDown(vaddr, PAGE_SIZE);
@@ -375,7 +460,9 @@ struct PageManager::Impl {
 		{
 			std::lock_guard lock(hot_pending_mutex);
 			pending.swap(hot_pending);
+			hot_pending_count.store(0, std::memory_order_release);
 		}
+		if (!pending.empty()) hot_all_fresh.store(false, std::memory_order_release);
 		for (const auto page: pending) {
 			Region* region = nullptr;
 			bool    on     = false;
@@ -383,7 +470,7 @@ struct PageManager::Impl {
 				SpinGuard lock(region->lock);
 				on = state->hot == HOT_ON || state->hot == HOT_PROMOTING;
 			}
-			if (on && hot_pages.emplace(page, now).second) {
+			if (on && hot_pages.emplace(page, HotEntry {.last = now, .joined = hot_epoch}).second) {
 				hot_runs_dirty = true;
 			} else {
 				hot_count.fetch_sub(1, std::memory_order_relaxed);
@@ -442,23 +529,33 @@ struct PageManager::Impl {
 		const auto other     = take(protects[3]);
 		const auto scans     = take(hot_scans);
 		const auto scoped    = take(hot_scoped_scans);
+		const auto scoped_hits    = take(hot_scoped_hits);
+		const auto scoped_skipped = take(hot_scoped_skipped);
+		const auto span_scans     = take(hot_span_scans);
+		const auto refused_gpu    = take(hot_refused_gpu);
+		const auto lockfree       = take(hot_lockfree_skips);
 		const auto scan_ns   = take(hot_scan_ns);
 		const auto collected = take(hot_collected);
 		const auto promoted  = take(hot_promoted);
 		const auto idle      = take(hot_idle);
 		const auto lost      = take(hot_lost);
 		const auto refused   = take(hot_refused);
-		char       line[896];
+		char       line[1500];
 		std::snprintf(line, sizeof(line),
 		              "[kyty-hot-pages] summary of the last %.0f s: %" PRIu64 " guest write faults, %" PRIu64
 		              " page protections (%" PRIu64 " read only, %" PRIu64 " writable, %" PRIu64 " no access, %" PRIu64
 		              " other); %" PRIu64 " pages watched without a fault in %" PRIu64 " clusters, %" PRIu64
 		              " collections and %" PRIu64 " before GPU writes in %.3f s, %" PRIu64 " page writes collected, %" PRIu64 " pages promoted, %" PRIu64
-		              " demoted when idle, %" PRIu64 " that lost their watch, %" PRIu64 " refused\n",
+		              " demoted when idle, %" PRIu64 " that lost their watch, %" PRIu64 " refused; before GPU writes: %" PRIu64
+		              " with hot pages in the range, %" PRIu64 " skipped by the epoch; %" PRIu64 " full collections as one span scan,"
+		              " cluster span %.1f MiB; %" PRIu64 " pages sent back to faults for also being GPU-written; %" PRIu64
+		              " collections before GPU writes skipped without the lock\n",
 		              static_cast<double>(now_ns - last) / 1e9, faults, read_only + writable + no_access + other, read_only,
 		              writable, no_access, other, hot_page_total.load(std::memory_order_relaxed),
 		              hot_run_total.load(std::memory_order_relaxed), scans, scoped, static_cast<double>(scan_ns) / 1e9, collected,
-		              promoted, idle, lost, refused);
+		              promoted, idle, lost, refused, scoped_hits, scoped_skipped, span_scans,
+		              static_cast<double>(hot_span_bytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0), refused_gpu,
+		              lockfree);
 		Log::WriteToConsoleAndLog(line);
 	}
 
@@ -467,7 +564,30 @@ struct PageManager::Impl {
 	std::mutex                              region_mutex;
 
 	std::mutex                                  hot_mutex;
-	std::map<uint64_t, uint32_t>                hot_pages;
+	// page -> when it was last seen written (seconds) and the collection epoch it joined at
+	struct HotEntry {
+		uint32_t last   = 0;
+		uint32_t joined = 0;
+	};
+	std::map<uint64_t, HotEntry>                hot_pages;
+	// yotei/debug-markers (KYTY_HOT_SCOPED_EPOCH=1): every full collection (a sync point: submission start, a passing
+	// wait, a flip, host commands) starts a new epoch; hot_full_epoch is the last one that collected every hot page.
+	// A collection before a GPU write is skipped when that epoch is the current one and every hot page in the range had
+	// joined before it: guest-ordered CPU writes before the GPU work were collected at its sync point, and only racy
+	// writes made since are left to the next sync point.
+	uint32_t                                    hot_epoch      = 0;
+	uint32_t                                    hot_full_epoch = 0;
+	// lock-free view of the same (KYTY_HOT_SCOPED_EPOCH): true while the last full collection covered every hot page,
+	// no page joined since and none waits to join; a collection before a GPU write then returns without hot_mutex,
+	// which the CP holds through each full collection
+	std::atomic<bool>                           hot_all_fresh {false};
+	std::atomic<uint32_t>                       hot_pending_count {0};
+	std::atomic<uint64_t>                       hot_lockfree_skips {0};
+	std::atomic<uint64_t>                       hot_scoped_hits {0};
+	std::atomic<uint64_t>                       hot_span_scans {0};
+	std::atomic<uint64_t>                       hot_refused_gpu {0};
+	std::atomic<uint64_t>                       hot_span_bytes {0};
+	std::atomic<uint64_t>                       hot_scoped_skipped {0};
 	std::vector<std::pair<uint64_t, uint64_t>>  hot_runs;
 	std::vector<std::pair<uint64_t, uint64_t>>  hot_clusters;
 	bool                                        hot_runs_dirty = false;
@@ -570,6 +690,38 @@ void PageManager::ReapplyProtection(uint64_t vaddr, uint64_t size) {
 	m_impl->ReapplyProtection(vaddr, size);
 }
 
+void PageManager::SetRelaxSink(std::vector<DeferredRange>* sink) noexcept {
+	t_relax_sink = sink;
+}
+
+void PageManager::NoteExecutionThread() noexcept {
+	t_execution_thread = true;
+}
+
+void PageManager::NoteRelaxPending(int64_t delta) noexcept {
+	g_relax_pending.fetch_add(delta, std::memory_order_acq_rel);
+}
+
+bool PageManager::RelaxPending() noexcept {
+	return g_relax_pending.load(std::memory_order_acquire) != 0;
+}
+
+void PageManager::ApplyCurrentProtection(uint64_t vaddr, uint64_t size) {
+	m_impl->ApplyCurrent(vaddr, size);
+}
+
+bool PageManager::AccessAllowed(uint64_t vaddr, PageFaultAccess access) const {
+	auto* region = m_impl->FindRegion(vaddr);
+	if (region == nullptr) {
+		return true;
+	}
+	const auto page  = static_cast<size_t>((vaddr % REGION_SIZE) / PAGE_SIZE);
+	SpinGuard  lock(region->lock);
+	const auto perms = region->pages[page].Perms();
+	return access == PageFaultAccess::Write ? perms == Common::VirtualMemory::Mode::ReadWrite
+	                                        : perms != Common::VirtualMemory::Mode::NoAccess;
+}
+
 template <bool track, bool is_read>
 void PageManager::UpdatePageWatchers(uint64_t vaddr, uint64_t size) {
 	m_impl->UpdatePageWatchers<track, is_read>(vaddr, size, nullptr);
@@ -612,7 +764,7 @@ bool PageManager::HotPagesEnabled() noexcept {
 	return enabled;
 }
 
-void PageManager::NoteWriteFault(uint64_t vaddr) {
+void PageManager::NoteWriteFault(uint64_t vaddr, bool eager) {
 	auto& impl = *m_impl;
 	impl.guest_write_faults.fetch_add(1, std::memory_order_relaxed);
 	if (!HotPagesEnabled() || !GuestRange {vaddr, 1}.Valid()) return;
@@ -628,7 +780,7 @@ void PageManager::NoteWriteFault(uint64_t vaddr) {
 			state->fault_window = window;
 			state->write_faults = 0;
 		}
-		if (++state->write_faults < HOT_FAULTS) return;
+		if (++state->write_faults < (eager ? 1 : HOT_FAULTS)) return;
 		state->write_faults = 0;
 		if (impl.hot_count.load(std::memory_order_relaxed) >= HOT_PAGE_CAP) return;
 		state->hot = HOT_PROMOTING;
@@ -644,6 +796,8 @@ void PageManager::NoteWriteFault(uint64_t vaddr) {
 	{
 		std::lock_guard lock(impl.hot_pending_mutex);
 		impl.hot_pending.push_back(page);
+		impl.hot_pending_count.fetch_add(1, std::memory_order_release);
+		impl.hot_all_fresh.store(false, std::memory_order_release);
 	}
 	impl.hot_promoted.fetch_add(1, std::memory_order_relaxed);
 	impl.hot_any.store(true, std::memory_order_release);
@@ -661,6 +815,11 @@ void PageManager::CollectHotPageWrites(HotPageWritten written, void* context, ui
 	if (!scoped) impl.LogHotSummary(Common::SteadyNs());
 	if (!impl.hot_any.load(std::memory_order_acquire)) return;
 	if (scoped && (vaddr > UINT64_MAX - size || !impl.MayHaveHotPages(vaddr, size))) return;
+	if (scoped && ScopedEpochOn() && impl.hot_all_fresh.load(std::memory_order_acquire) &&
+	    impl.hot_pending_count.load(std::memory_order_acquire) == 0) {
+		impl.hot_lockfree_skips.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
 	std::vector<uint64_t> reported;
 	std::vector<uint64_t> lost;
 	std::vector<uint64_t> idle;
@@ -689,30 +848,56 @@ void PageManager::CollectHotPageWrites(HotPageWritten written, void* context, ui
 			auto       it    = impl.hot_pages.lower_bound(Common::AlignDown(vaddr, PAGE_SIZE));
 			uint64_t   first = 0;
 			uint64_t   last  = 0;
+			bool       fresh = ScopedEpochOn() && impl.hot_full_epoch != 0 && impl.hot_full_epoch == impl.hot_epoch;
 			for (; it != impl.hot_pages.end() && it->first < end; ++it) {
 				if (last == 0) first = it->first;
 				last = it->first + PAGE_SIZE;
+				if (it->second.joined >= impl.hot_full_epoch) fresh = false;
 			}
-			if (last != 0 && !collect(first, last, false)) lose(first, last);
+			if (last != 0) {
+				impl.hot_scoped_hits.fetch_add(1, std::memory_order_relaxed);
+				if (fresh) {
+					impl.hot_scoped_skipped.fetch_add(1, std::memory_order_relaxed);
+				} else if (!collect(first, last, false)) {
+					lose(first, last);
+				}
+			}
 		} else {
 			if (impl.hot_runs_dirty) impl.RebuildHotRuns();
+			const auto epoch      = ++impl.hot_epoch;
+			const auto lost_start = lost.size();
 			if (now != impl.hot_last_sweep) {
 				for (const auto& [begin, end]: impl.hot_runs) {
 					if (!collect(begin, end, true)) push(&lost, begin, end);
 				}
+			} else if (const auto span_limit = SpanScanLimit();
+			           span_limit != 0 && impl.hot_clusters.size() > 1 &&
+			           impl.hot_clusters.back().second - impl.hot_clusters.front().first <= span_limit &&
+			           collect(impl.hot_clusters.front().first, impl.hot_clusters.back().second, false)) {
+				// yotei/debug-markers (KYTY_HOT_SPAN_SCAN_MB=<n>): one loose scan over the span of all clusters instead
+				// of one per cluster; the pages between them are not registered and report nothing
+				impl.hot_span_scans.fetch_add(1, std::memory_order_relaxed);
 			} else {
 				for (const auto& [begin, end]: impl.hot_clusters) {
 					if (!collect(begin, end, false)) lose(begin, end);
 				}
 			}
+			if (!impl.hot_clusters.empty()) {
+				impl.hot_span_bytes.store(impl.hot_clusters.back().second - impl.hot_clusters.front().first,
+				                          std::memory_order_relaxed);
+			}
+			if (lost.size() == lost_start) impl.hot_full_epoch = epoch;
+			// fresh only if nothing joined or waits to join since this collection's merge
+			impl.hot_all_fresh.store(lost.size() == lost_start && impl.hot_pending_count.load(std::memory_order_acquire) == 0,
+			                         std::memory_order_release);
 		}
 		for (const auto page: reported) {
-			if (auto it = impl.hot_pages.find(page); it != impl.hot_pages.end()) it->second = now;
+			if (auto it = impl.hot_pages.find(page); it != impl.hot_pages.end()) it->second.last = now;
 		}
 		if (!scoped && now != impl.hot_last_sweep) {
 			impl.hot_last_sweep = now;
-			for (const auto& [page, last]: impl.hot_pages) {
-				if (now - last >= HOT_IDLE_SECONDS && idle.size() < HOT_IDLE_PER_SWEEP) idle.push_back(page);
+			for (const auto& [page, entry]: impl.hot_pages) {
+				if (now - entry.last >= HOT_IDLE_SECONDS && idle.size() < HOT_IDLE_PER_SWEEP) idle.push_back(page);
 			}
 		}
 		for (const auto* pages: {&lost, &idle}) {
@@ -731,6 +916,7 @@ void PageManager::CollectHotPageWrites(HotPageWritten written, void* context, ui
 		(scoped ? impl.hot_scoped_scans : impl.hot_scans).fetch_add(1, std::memory_order_relaxed);
 		impl.hot_scan_ns.fetch_add(Common::SteadyNs() - started, std::memory_order_relaxed);
 	}
+	if (!lost.empty()) impl.hot_all_fresh.store(false, std::memory_order_release);
 	for (const auto page: lost) {
 		impl.Demote(page, true);
 		watch.Unwatch(page, page + PAGE_SIZE);
@@ -760,7 +946,7 @@ bool PageManager::HasHotPages() const noexcept {
 	return m_impl->hot_any.load(std::memory_order_acquire);
 }
 
-void PageManager::ForgetHotPages(uint64_t vaddr, uint64_t size) {
+void PageManager::ForgetHotPages(uint64_t vaddr, uint64_t size, bool refuse) {
 	auto& impl = *m_impl;
 	if (!impl.hot_any.load(std::memory_order_acquire) || size == 0 || vaddr > UINT64_MAX - size) return;
 	std::vector<uint64_t> pages;
@@ -782,6 +968,15 @@ void PageManager::ForgetHotPages(uint64_t vaddr, uint64_t size) {
 	for (const auto page: pages) {
 		impl.Demote(page, false);
 		watch.Unwatch(page, page + PAGE_SIZE);
+		if (refuse) {
+			// yotei/debug-markers: a refused page stays on mprotect faults (NoteWriteFault promotes only cold pages)
+			Impl::Region* region = nullptr;
+			if (auto* state = impl.FindPage(page, &region); state != nullptr) {
+				SpinGuard lock(region->lock);
+				if (state->hot == HOT_COLD) state->hot = HOT_REFUSED;
+			}
+			impl.hot_refused_gpu.fetch_add(1, std::memory_order_relaxed);
+		}
 	}
 }
 

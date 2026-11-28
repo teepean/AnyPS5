@@ -1,0 +1,276 @@
+#version 460
+// yotei/debug-markers: native batched replacement of Ghost of Yotei's per-emitter particle binning shaders.
+// The game runs each step as hundreds of one-workgroup wave64 dispatches per frame (one per emitter); here one
+// dispatch runs the step for every emitter of a batch. Built with -DKIND= (and -DLOOP=1 for 1 and 3):
+//   0 = reset   (da2b8cf2bbe8408d): bins[i].count = bins[i].offset = 0 for i < bin_count
+//   1 = bin     (d37c399c300bf369): per particle: 4-plane sphere cull, then either bin it (count per bin, bin byte
+//                                    per particle, 0xff = culled) or (mode 1) append it to one visible list
+//   2 = scan    (aad79df74b12139f): bins[i].offset = exclusive prefix sum of bins[].count, count = 0 (<= 64 bins)
+//   3 = scatter (c35bd03cbd76019d): per binned particle: list[first + offset(bin) + atomicAdd(bin count)] = index
+// LOOP = 0: workgroups map to (emitter, 64 particles) through a group map sized on the CPU (the game's sizes).
+// LOOP = 1: one workgroup per emitter loops over the emitter's particles (count read on the GPU: no CPU sizes).
+// KIND 4 = fused: one workgroup per emitter runs reset, bin, scan and scatter with workgroup barriers in between
+//          (Instance.groups = phase mask); no device-wide barrier between the steps (emitters are independent).
+// Buffers are the game's own (guest V# descriptors resolved to device addresses by the host, nativeParticles.cpp).
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+
+#ifndef LOOP
+#define LOOP 0
+#endif
+
+layout(local_size_x = 64) in;
+
+// A guest buffer descriptor (V#) resolved by the host: element i at address + i * stride, i < records.
+struct GuestBuffer {
+	uint64_t address;
+	uint     stride;
+	uint     records;
+};
+
+// One emitter of the batch.
+struct Instance {
+	GuestBuffer bins;        // reset/scan: table+4; bin: table+0x68; scatter: table+0x18
+	GuestBuffer particles;   // bin: table+0x58 (position +0, +16, +32; bin key half at +46)
+	GuestBuffer bin_bytes;   // bin: table+0x88; scatter: table+0x8
+	GuestBuffer list;        // bin (mode 1): table+0x78; scatter: table+0x28
+	uint64_t    header;      // bin: *(table+0x50); scatter: *(table+0): +8 first particle, +12 particle count
+	float       planes[16];  // bin: table+0xc, +0x1c, +0x2c, +0x3c (xyz normal, w distance), 4 floats each
+	uint        bin_count;   // reset/scan: table+0
+	uint        cull;        // bin: table+4 (0: everything is visible)
+	uint        radius_mode; // bin: table+0 (!= 0: radius = 2 * |v(+16)|, else |v(+16) + v(+32)|)
+	uint        mode;        // bin: table+8 (1: one visible list instead of bins)
+	uint        groups;      // workgroups of the original dispatch (LOOP = 0)
+	uint        group_base;  // first workgroup of this instance in the batched dispatch (LOOP = 0)
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Instances {
+	Instance instance[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer GroupMap {
+	uint instance_of_group[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer Word {
+	uint value;
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Vec3 {
+	vec3 value;
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer Half16 {
+	uint16_t value;
+};
+layout(buffer_reference, std430, buffer_reference_align = 1) coherent buffer Byte {
+	uint8_t value;
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Header {
+	uint unused0;
+	uint unused1;
+	uint first;
+	uint count;
+};
+
+layout(push_constant, std430) uniform Push {
+	uint64_t instances;   // Instances
+	uint64_t group_map;   // GroupMap (bin, scatter with LOOP = 0): instance index per workgroup
+	uint     instance_count;
+} pc;
+
+uint64_t ElementAddress(GuestBuffer b, uint index, uint offset) {
+	return b.address + uint64_t(index) * uint64_t(b.stride) + uint64_t(offset);
+}
+
+bool InRange(GuestBuffer b, uint index) {
+	return b.address != 0ul && index < b.records;
+}
+
+#if KIND == 2 || KIND == 4
+shared uint s_counts[64];
+#endif
+
+#if KIND == 1 || KIND == 4
+void BinParticle(Instance inst, uint first, uint particle) {
+	bool visible = true;
+	if (inst.cull != 0u) {
+		const vec3 a = InRange(inst.particles, particle) ? Vec3(ElementAddress(inst.particles, particle, 16)).value : vec3(0.0);
+		float radius;
+		if (inst.radius_mode != 0u) {
+			radius = 2.0 * sqrt(dot(a, a));
+		} else {
+			const vec3 b = InRange(inst.particles, particle) ? Vec3(ElementAddress(inst.particles, particle, 32)).value : vec3(0.0);
+			const vec3 c = a + b;
+			radius = sqrt(dot(c, c));
+		}
+		const vec3 position = InRange(inst.particles, particle) ? Vec3(ElementAddress(inst.particles, particle, 0)).value : vec3(0.0);
+		for (int p = 0; p < 4 && visible; p++) {
+			// The original keeps a lane while !(dot <= w - radius), i.e. it also keeps NaN.
+			const vec3 normal = vec3(inst.planes[p * 4], inst.planes[p * 4 + 1], inst.planes[p * 4 + 2]);
+			visible = !(dot(normal, position) <= inst.planes[p * 4 + 3] - radius);
+		}
+	}
+	if (inst.mode == 1u) {
+		if (visible && inst.bins.address != 0ul && inst.bins.records != 0u) {
+			const uint slot  = atomicAdd(Word(inst.bins.address + 4ul).value, 1u);   // V# without index (offset 4)
+			const uint where = first + slot;
+			if (InRange(inst.list, where)) {
+				Word(ElementAddress(inst.list, where, 0)).value = particle;
+			}
+		}
+	} else {
+		uint bin = 0xffu;
+		if (visible) {
+			const uint key = InRange(inst.particles, particle) ? uint(Half16(ElementAddress(inst.particles, particle, 46)).value) : 0u;
+			bin = (key >> 10u) & 0x3fu;
+			if (InRange(inst.bins, bin)) {
+				atomicAdd(Word(ElementAddress(inst.bins, bin, 4)).value, 1u);
+			}
+		}
+		if (InRange(inst.bin_bytes, particle)) {
+			Byte(ElementAddress(inst.bin_bytes, particle, 0)).value = uint8_t(bin);
+		}
+	}
+}
+#endif
+#if KIND == 3 || KIND == 4
+void ScatterParticle(Instance inst, uint first, uint particle) {
+	const uint bin = InRange(inst.bin_bytes, particle) ? uint(Byte(ElementAddress(inst.bin_bytes, particle, 0)).value) : 0xffu;
+	if (bin != 0xffu && InRange(inst.bins, bin)) {
+		const uint offset = Word(ElementAddress(inst.bins, bin, 16)).value + first;
+		const uint slot   = atomicAdd(Word(ElementAddress(inst.bins, bin, 4)).value, 1u);
+		const uint where  = offset + slot;
+		if (InRange(inst.list, where)) {
+			Word(ElementAddress(inst.list, where, 0)).value = particle;
+		}
+	}
+}
+#endif
+
+void main() {
+#if KIND == 4
+	const uint instance_index = gl_WorkGroupID.x;
+	if (instance_index >= pc.instance_count) {
+		return;   // uniform for the whole workgroup
+	}
+	const Instance inst   = Instances(pc.instances).instance[instance_index];
+	const uint     phases = inst.groups;   // bit0 reset, bit1 bin, bit2 scan, bit3 scatter
+	const uint     i      = gl_LocalInvocationID.x;
+	if ((phases & 1u) != 0u && i < inst.bin_count && InRange(inst.bins, i)) {
+		Word(ElementAddress(inst.bins, i, 4)).value  = 0u;
+		Word(ElementAddress(inst.bins, i, 16)).value = 0u;
+	}
+	memoryBarrier();
+	barrier();
+	uint first = 0u;
+	uint count = 0u;
+	if (inst.header != 0ul) {
+		Header header = Header(inst.header);
+		first         = header.first;
+		count         = header.count;
+	}
+	if ((phases & 2u) != 0u) {
+		for (uint local = i; local < count; local += 64u) {
+			BinParticle(inst, first, first + local);
+		}
+	}
+	memoryBarrier();
+	barrier();
+	if ((phases & 4u) != 0u) {
+		uint bin_value = 0u;
+		if (i < inst.bin_count && InRange(inst.bins, i)) {
+			bin_value = Word(ElementAddress(inst.bins, i, 4)).value;
+		}
+		s_counts[i] = bin_value;
+		barrier();
+		uint prefix = 0u;
+		for (uint j = 0u; j < i; j++) {
+			prefix += s_counts[j];
+		}
+		if (InRange(inst.bins, i)) {
+			Word(ElementAddress(inst.bins, i, 4)).value  = 0u;
+			Word(ElementAddress(inst.bins, i, 16)).value = prefix;
+		}
+	}
+	memoryBarrier();
+	barrier();
+	if ((phases & 8u) != 0u) {
+		for (uint local = i; local < count; local += 64u) {
+			ScatterParticle(inst, first, first + local);
+		}
+	}
+#endif
+#if KIND == 0 || KIND == 2
+	const uint instance_index = gl_WorkGroupID.x;
+	if (instance_index >= pc.instance_count) {
+		return;
+	}
+	const Instance inst = Instances(pc.instances).instance[instance_index];
+	const uint     i    = gl_LocalInvocationID.x;   // the original runs exactly one 64-lane workgroup
+#endif
+
+#if KIND == 0
+	if (i < inst.bin_count && InRange(inst.bins, i)) {
+		Word(ElementAddress(inst.bins, i, 4)).value  = 0u;
+		Word(ElementAddress(inst.bins, i, 16)).value = 0u;
+	}
+#elif KIND == 2
+	// The original: lanes >= bin_count contribute 0, then all 64 lanes store (exec is restored to every lane);
+	// only the buffer range check (idxen against the V#'s records) drops stores.
+	uint count = 0u;
+	if (i < inst.bin_count && InRange(inst.bins, i)) {
+		count = Word(ElementAddress(inst.bins, i, 4)).value;
+	}
+	s_counts[i] = count;
+	barrier();
+	uint prefix = 0u;   // exclusive prefix (64 bins at most: a plain loop is cheaper than a scan network here)
+	for (uint j = 0u; j < i; j++) {
+		prefix += s_counts[j];
+	}
+	if (InRange(inst.bins, i)) {
+		Word(ElementAddress(inst.bins, i, 4)).value  = 0u;
+		Word(ElementAddress(inst.bins, i, 16)).value = prefix;
+	}
+#elif KIND == 4
+	// the fused kernel is above
+#elif LOOP == 1
+	const uint instance_index = gl_WorkGroupID.x;
+	if (instance_index >= pc.instance_count) {
+		return;
+	}
+	const Instance inst = Instances(pc.instances).instance[instance_index];
+	if (inst.header == 0ul) {
+		return;
+	}
+	Header     header = Header(inst.header);
+	const uint first  = header.first;
+	const uint count  = header.count;
+	for (uint local = gl_LocalInvocationID.x; local < count; local += 64u) {
+#if KIND == 1
+		BinParticle(inst, first, first + local);
+#else
+		ScatterParticle(inst, first, first + local);
+#endif
+	}
+#else
+	const uint instance_index = GroupMap(pc.group_map).instance_of_group[gl_WorkGroupID.x];
+	if (instance_index >= pc.instance_count) {
+		return;
+	}
+	const Instance inst  = Instances(pc.instances).instance[instance_index];
+	const uint     local = (gl_WorkGroupID.x - inst.group_base) * 64u + gl_LocalInvocationID.x;
+	if (inst.header == 0ul) {
+		return;
+	}
+	Header header = Header(inst.header);
+	if (local >= header.count) {
+		return;
+	}
+#if KIND == 1
+	BinParticle(inst, header.first, header.first + local);
+#else
+	ScatterParticle(inst, header.first, header.first + local);
+#endif
+#endif
+}

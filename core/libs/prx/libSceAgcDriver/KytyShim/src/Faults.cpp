@@ -13,6 +13,10 @@
 #include "prx/libSceAgcDriver/KytyShim/src/FaultReplay.hpp"
 
 #include <atomic>
+#include <string>
+#include <cstdio>
+#include <chrono>
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -137,6 +141,77 @@ bool PrepareHostWrite(std::uintptr_t address, std::size_t bytes) {
     return Libs::LibKernel::Memory::TryPrepareHostWrite(address, bytes);
 }
 
+
+// yotei/debug-markers: which guest instructions fault on GPU-written memory (CPU readbacks of GPU results),
+// "[kyty-readback-sites]" every 10 s with the top sites by time (KYTY_READBACK_SITES=1).
+struct ReadbackSite {
+    std::atomic<std::uint64_t> rip {0};
+    std::atomic<std::uint64_t> count {0};
+    std::atomic<std::uint64_t> ns {0};
+    std::atomic<std::uint64_t> address {0};
+};
+constexpr std::size_t       ReadbackSiteSlots = 4096;
+ReadbackSite                g_readback_sites[ReadbackSiteSlots];
+std::atomic<std::uint64_t>  g_readback_sites_last {0};
+std::atomic<bool>           g_readback_sites_printing {false};
+
+bool ReadbackSitesEnabled() {
+    static const bool on = [] {
+        const char* value = std::getenv("KYTY_READBACK_SITES");
+        return value != nullptr && value[0] == '1';
+    }();
+    return on;
+}
+
+std::uint64_t SteadyNowNs() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                          std::chrono::steady_clock::now().time_since_epoch())
+                                          .count());
+}
+
+void NoteReadbackSite(std::uint64_t rip, std::uint64_t ns, std::uint64_t address) {
+    std::size_t slot = static_cast<std::size_t>((rip * 0x9E3779B97F4A7C15ull) >> 52) % ReadbackSiteSlots;
+    for (std::size_t probe = 0; probe < 32; probe++, slot = (slot + 1) % ReadbackSiteSlots) {
+        auto&         site     = g_readback_sites[slot];
+        std::uint64_t expected = 0;
+        if (site.rip.load(std::memory_order_relaxed) == rip ||
+            site.rip.compare_exchange_strong(expected, rip, std::memory_order_relaxed) || expected == rip) {
+            site.count.fetch_add(1, std::memory_order_relaxed);
+            site.ns.fetch_add(ns, std::memory_order_relaxed);
+            site.address.store(address, std::memory_order_relaxed);
+            break;
+        }
+    }
+    const auto now  = SteadyNowNs();
+    auto       last = g_readback_sites_last.load(std::memory_order_relaxed);
+    if (last == 0) {
+        g_readback_sites_last.compare_exchange_strong(last, now, std::memory_order_relaxed);
+        return;
+    }
+    if (now - last < 10'000'000'000ull || !g_readback_sites_last.compare_exchange_strong(last, now)) {
+        return;
+    }
+    struct Row { std::uint64_t rip, count, ns, address; };
+    static Row rows[ReadbackSiteSlots];  // not on the (possibly alternate signal) stack; one printer at a time
+    std::size_t used = 0;
+    for (auto& site: g_readback_sites) {
+        const auto count = site.count.exchange(0, std::memory_order_relaxed);
+        const auto spent = site.ns.exchange(0, std::memory_order_relaxed);
+        if (count != 0) rows[used++] = {site.rip.load(std::memory_order_relaxed), count, spent, site.address.load(std::memory_order_relaxed)};
+    }
+    std::sort(rows, rows + used, [](const Row& a, const Row& b) { return a.ns > b.ns; });
+    std::string text = "[kyty-readback-sites] last 10 s, top guest instructions faulting on GPU-written memory (rip count ms):";
+    for (std::size_t i = 0; i < used && i < 25; i++) {
+        char item[96];
+        std::snprintf(item, sizeof(item), " 0x%llx %llu %.0f @0x%llx;", static_cast<unsigned long long>(rows[i].rip),
+                      static_cast<unsigned long long>(rows[i].count), static_cast<double>(rows[i].ns) / 1e6,
+                      static_cast<unsigned long long>(rows[i].address));
+        text += item;
+    }
+    text += "\n";
+    std::fputs(text.c_str(), stderr);
+}
+
 bool ResolveFault(FaultContext& context, GpuAccess access, std::uint64_t address, std::uint64_t rip) {
     namespace Memory = Libs::LibKernel::Memory;
     namespace Walker = Libs::Graphics::ShaderRecompiler::IR;
@@ -158,7 +233,10 @@ bool ResolveFault(FaultContext& context, GpuAccess access, std::uint64_t address
     }
     const bool after = access == GpuAccess::Read && ReplayAfterReadbackEnabled();
     if (after) Memory::AllowReplayAfterReadback();
+    const bool          note_site = access == GpuAccess::Read && ReadbackSitesEnabled();
+    const std::uint64_t fault_ns  = note_site ? SteadyNowNs() : 0;
     if (Memory::HandleGpuFault(access, address)) {
+        if (note_site) NoteReadbackSite(rip, SteadyNowNs() - fault_ns, address);
         Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
         if (after) FinishReplayAfterReadback(context, address);
         return true;

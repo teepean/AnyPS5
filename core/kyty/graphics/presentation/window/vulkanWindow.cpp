@@ -6,6 +6,7 @@
 #include "common/profiler.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
+#include "graphics/host_gpu/renderer/laneRouting.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -562,6 +563,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	}
 	LOGF("Vulkan fragment shader pixel interlock: %s\n",
 	     graphics.fragment_shader_pixel_interlock_enabled ? "true" : "false");
+	if (const char* diag = std::getenv("KYTY_SHADER_DIAG"); diag != nullptr && *diag != '\0') {
+		graphics.pipeline_executable_info_enabled = add(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
+	}
 #endif
 	graphics.sampler_filter_minmax_enabled      = supported12.samplerFilterMinmax;
 
@@ -726,7 +730,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	LOGF("Vulkan native ray tracing: %s\n", graphics.native_ray_tracing_enabled ? "true" : "false");
 	RayTracing::SetDeviceSupport(graphics.native_ray_tracing_enabled);
 	const float                              queue_priority = 1.0f;
-	std::array<vk::DeviceQueueCreateInfo, 2> queue_create_infos {};
+	std::array<vk::DeviceQueueCreateInfo, 3> queue_create_infos {};
 	queue_create_infos[0] = {
 	    .queueFamilyIndex = queue_family, .queueCount = 1, .pQueuePriorities = &queue_priority};
 	uint32_t   queue_create_count = 1;
@@ -742,6 +746,31 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 			    .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &queue_priority};
 			break;
 		}
+	}
+	// KYTY_LANES (async overlap): one queue of a compute-only family per routed guest queue
+	graphics.compute_family      = static_cast<uint32_t>(-1);
+	graphics.compute_queue_count = 0;
+	static const std::array<float, GraphicContext::MaxComputeQueues> compute_priorities {1.0f, 1.0f, 1.0f, 1.0f,
+	                                                                                    1.0f, 1.0f, 1.0f};
+	if (const auto wanted = LaneRouting::LaneCount() - 1; wanted != 0) {
+		for (uint32_t family = 0; family < families.size(); family++) {
+			const auto flags = families[family].queueFlags;
+			if (family != queue_family && families[family].queueCount != 0 &&
+			    (flags & vk::QueueFlagBits::eCompute) && !(flags & vk::QueueFlagBits::eGraphics)) {
+				if (families[family].queueCount < wanted) {
+					EXIT("KYTY_LANES: %u lanes need %u compute queues, family %u has %u\n", wanted + 1, wanted, family,
+					     families[family].queueCount);
+				}
+				graphics.compute_family                  = family;
+				graphics.compute_queue_count             = wanted;
+				queue_create_infos[queue_create_count++] = {.queueFamilyIndex = family,
+				                                            .queueCount       = wanted,
+				                                            .pQueuePriorities = compute_priorities.data()};
+				break;
+			}
+		}
+		EXIT_IF(graphics.compute_family == static_cast<uint32_t>(-1));
+		LOGF("Vulkan lanes: %u compute queues of family %u\n", wanted, graphics.compute_family);
 	}
 	const auto                 extension_count = static_cast<uint32_t>(device_extensions.size());
 	const vk::DeviceCreateInfo create_info {.queueCreateInfoCount    = queue_create_count,
@@ -815,6 +844,12 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		auto& device_info     = create.get<vk::DeviceCreateInfo>();
 		library_enabled.pNext = const_cast<void*>(device_info.pNext);
 		device_info.pNext     = &library_enabled;
+	}
+	vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR executable_enabled {.pipelineExecutableInfo = VK_TRUE};
+	if (graphics.pipeline_executable_info_enabled) {
+		auto& device_info        = create.get<vk::DeviceCreateInfo>();
+		executable_enabled.pNext = const_cast<void*>(device_info.pNext);
+		device_info.pNext        = &executable_enabled;
 	}
 	vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT interlock_enabled {.fragmentShaderPixelInterlock = VK_TRUE};
 	if (graphics.fragment_shader_pixel_interlock_enabled) {
@@ -1147,6 +1182,9 @@ void WindowContext::CreateVulkan() {
 	EXIT_IF(graphic_ctx.queue == nullptr);
 	if (graphic_ctx.readback_family != static_cast<uint32_t>(-1)) {
 		graphic_ctx.device.getQueue(graphic_ctx.readback_family, 0, &graphic_ctx.readback_queue);
+	}
+	for (uint32_t index = 0; index < graphic_ctx.compute_queue_count; index++) {
+		graphic_ctx.device.getQueue(graphic_ctx.compute_family, index, &graphic_ctx.compute_queues[index]);
 	}
 	Dlss::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
 	           VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);

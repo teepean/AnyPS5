@@ -138,11 +138,11 @@ std::optional<InPlaceMemory::Imported> InPlaceMemory::Import(GraphicContext& gra
 	info.pNext = &external;
 	info.size  = size;
 	info.usage = static_cast<VkBufferUsageFlags>(usage);
-	const std::array<uint32_t, 2> families {graphics.queue_family, graphics.readback_family};
-	if (graphics.readback_family != static_cast<uint32_t>(-1)) {
+	const auto sharing = graphics.SharingFamilies();
+	if (sharing.count > 1) {
 		info.sharingMode           = VK_SHARING_MODE_CONCURRENT;
-		info.queueFamilyIndexCount = 2;
-		info.pQueueFamilyIndices   = families.data();
+		info.queueFamilyIndexCount = sharing.count;
+		info.pQueueFamilyIndices   = sharing.families.data();
 	}
 	VkBuffer buffer = VK_NULL_HANDLE;
 	if (d.vkCreateBuffer(device, &info, nullptr, &buffer) != VK_SUCCESS) {

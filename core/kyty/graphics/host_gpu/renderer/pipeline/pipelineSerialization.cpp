@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineStoreFormat.h"
+#include "graphics/host_gpu/renderer/pipeline/graphicsTranslated.h"
 
 #include "common/logging/log.h"
 #include "common/parallelFor.h"
@@ -335,10 +336,15 @@ bool PipelineCache::ReadRecord(std::span<const uint8_t> frame_bytes, StoreRecord
 				return false;
 			}
 			record.plan_loaded = ShaderRecompiler::IR::LoadResourcePlan(plan, record.plan);
-			module.module      = CompileSPV(spirv, m_graphics.device);
+			DumpShaderDiagSpirv(module.info.shader_hash, spirv, "store");
+			DumpShaderDiagSpirv(module.info.shader_hash, plain_spirv, "store-plain");
+			// yotei/debug-markers (graphicsTranslated.h): dump Kyty's SPIR-V, or create the module from a translation
+			const auto translated = GraphicsTranslated::NoteModule(record.key.stage, record.key.hash, module.id, spirv);
+			module.module      = CompileSPV(translated.empty() ? spirv : translated, m_graphics.device);
+			module.translated  = !translated.empty();
 			module.spirv_words = static_cast<uint32_t>(spirv.size());
 			if (!plain_spirv.empty()) {
-				module.plain = MakePlainModule(module, plain_spirv, m_graphics.device);
+				module.plain = MakePlainModule(module, translated.empty() ? plain_spirv : translated, m_graphics.device);
 				if (module.plain == nullptr) {
 					m_graphics.device.destroyShaderModule(module.module, nullptr);
 					return false;

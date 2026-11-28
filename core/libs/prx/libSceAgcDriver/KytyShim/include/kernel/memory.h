@@ -169,8 +169,28 @@ struct AheadAroundReads {
 	uint64_t read       = 0;
 	uint64_t gpu_bytes  = 0;
 	uint64_t image_page = 0;
+	uint64_t here_unprotected   = 0;
+	uint64_t here_not_gpu       = 0;
+	uint64_t here_texture       = 0;
+	uint64_t here_mirror_ok     = 0;
+	uint64_t here_mirror_failed = 0;
+	uint64_t here_backing       = 0;
+	uint64_t mirror_waits       = 0;
+	uint64_t mirror_wait_ns     = 0;
+	uint64_t pages_backing      = 0;
+	uint64_t pages_per_load     = 0;
+	// yotei/debug-markers: KYTY_WALKER_LINE_FAST pages and loads, and a 1-in-64 sample of the execute-side per-load path
+	uint64_t line_fast_pages    = 0;
+	uint64_t line_fast_loads    = 0;
+	uint64_t load_samples       = 0;
+	uint64_t load_sample_ns     = 0;
+	uint64_t loads_here         = 0;
 };
 [[nodiscard]] AheadAroundReads TakeAheadAroundReads();
+// yotei/debug-markers: synchronous readbacks of the execute thread's specialization reads since the last call: count, ns
+[[nodiscard]] std::pair<uint64_t, uint64_t> TakeExecuteSyncReadbacks();
+[[nodiscard]] uint64_t                      ExecuteSyncReadbackNsTotal();
+void                           NoteMirrorReadWait(uint64_t ns);
 bool                   TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size);
 bool                   CopySparseMemory(uint64_t vaddr, void* data, uint64_t size);
 bool                   IsBackingReadable(uint64_t vaddr, uint64_t size);

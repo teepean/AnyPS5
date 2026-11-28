@@ -574,6 +574,9 @@ KYTY_CP_OP_PARSER(CpOpCondExec) {
 	EXIT_NOT_IMPLEMENTED(addr == 0);
 	EXIT_NOT_IMPLEMENTED(payload_dw + exec_count >= dw);
 
+	if (!cp.DecisionReady(reinterpret_cast<const volatile void*>(addr), sizeof(uint32_t))) {
+		return payload_dw;   // suspended: retried later
+	}
 	if (cp.ReadDecisionValue<uint32_t>(reinterpret_cast<const volatile void*>(addr)) == 0) {
 		return payload_dw + exec_count;
 	}
@@ -1212,6 +1215,10 @@ KYTY_CP_OP_PARSER(CpOpPopMarker) {
 
 	auto dw_num = (cmd_id >> 16u) & 0x3fffu;
 
+	if (CommandProcessor::GuestMarkersEnabled()) {
+		cp.PopGuestMarker();
+	}
+
 	return dw_num + 1;
 }
 
@@ -1219,6 +1226,16 @@ KYTY_CP_OP_PARSER(CpOpPushMarker) {
 	KYTY_PROFILER_FUNCTION();
 
 	auto dw_num = (cmd_id >> 16u) & 0x3fffu;
+
+	// The body (dw_num + 1 dwords) holds the NUL-terminated marker text.
+	const auto* text      = reinterpret_cast<const char*>(buffer);
+	const auto  max_bytes = (size_t {dw_num} + 1u) * sizeof(uint32_t);
+	if (text[0] == '#') {
+		cp.NativeCallMarker(text, max_bytes);   // SR64 build: "#native:<id>:<payload>"
+	}
+	if (CommandProcessor::GuestMarkersEnabled()) {
+		cp.PushGuestMarker(text, max_bytes);
+	}
 
 	return dw_num + 1;
 }

@@ -1,4 +1,6 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/pipeline/graphicsTranslated.h"
+#include "graphics/host_gpu/renderer/pipeline/imageHeapPredictions.h"
 #if defined(ANYPS5_KYTY)
 #include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
 #endif
@@ -13,6 +15,8 @@
 #include "common/hackNotice.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/timer.h"
+#include <unordered_map>
 #include "common/threads.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/guest_gpu/graphicsRun.h"
@@ -51,6 +55,7 @@
 #include <fmt/format.h>
 #include <limits>
 #include <mutex>
+#include <unordered_set>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -194,6 +199,36 @@ void LogShaderVariantBuild(const char* stage, uint64_t shader_hash, uint32_t use
 	    std::chrono::steady_clock::now().time_since_epoch().count());
 }
 #endif
+
+// yotei/debug-markers: why the resolve thread can't materialize resources ahead, by the exit line inside
+// MaterializeResources (ResourceMaterialization.cpp); logged every 10 s as "[kyty-mat]".
+void NoteAheadMaterializeRefusal(uint32_t line) {
+	static std::atomic<uint64_t> lines[64] {};
+	static std::atomic<uint64_t> counts[64] {};
+	static std::atomic<int64_t>  last_log {0};
+	const uint32_t slot0 = (line * 2654435761u) & 63u;
+	for (uint32_t probe = 0; probe < 64; probe++) {
+		auto&    key  = lines[(slot0 + probe) & 63u];
+		uint64_t seen = key.load(std::memory_order_relaxed);
+		if (seen == 0 && key.compare_exchange_strong(seen, uint64_t {line} + 1u)) seen = uint64_t {line} + 1u;
+		if (seen == uint64_t {line} + 1u) {
+			counts[(slot0 + probe) & 63u].fetch_add(1, std::memory_order_relaxed);
+			break;
+		}
+	}
+	const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+	                        std::chrono::steady_clock::now().time_since_epoch()).count();
+	int64_t seen = last_log.load(std::memory_order_relaxed);
+	if (now - seen < 10 || !last_log.compare_exchange_strong(seen, now)) return;
+	std::vector<std::pair<uint64_t, uint64_t>> top;
+	for (uint32_t i = 0; i < 64; i++) {
+		if (counts[i].load() != 0) top.emplace_back(counts[i].load(), lines[i].load() - 1u);
+	}
+	std::sort(top.begin(), top.end(), std::greater<>());
+	std::string text = "[kyty-mat] ahead materialize refusals so far by exit line (count@line):";
+	for (const auto& [count, at]: top) text += fmt::format(" {}@{};", count, at);
+	Log::WriteToConsoleAndLog(text + "\n");
+}
 
 bool ReadAheadStrict(void* userdata, uint64_t address, std::span<uint32_t> values) {
 	return !values.empty() && static_cast<GuestReadLog*>(userdata)->Read(address, values.data(),
@@ -378,6 +413,56 @@ void RecordAheadLoad(void* userdata, uint64_t address, uint32_t value, uint32_t 
 void RecordAheadLoads(void* userdata, std::span<const uint64_t> loads) {
 	static_cast<GuestReadLog*>(userdata)->RecordLoads(loads);
 }
+
+// KYTY_AHEAD_IMAGE_HEAP (yotei/debug-markers, ported from simnJS f474daa3af): the resolve thread's image heap. It
+// records every request and answers with the last result Execute published for that table or list; Execute replays
+// the requests at execution and resolves again when one returns something else.
+class AheadImageHeap final: public ShaderRecompiler::IR::ImageHeapSource {
+public:
+	AheadImageHeap(ShaderRecompiler::IR::ImageHeapSource& heap, std::vector<AheadHeapAcquisition>& acquisitions)
+	    : m_heap(heap), m_acquisitions(acquisitions) {}
+
+	bool Acquire(const ShaderRecompiler::IR::ImageHeapRequest& request, ShaderRecompiler::IR::ImageHeapView& view) override {
+		auto& acquisition   = m_acquisitions.emplace_back();
+		acquisition.request = request;
+		if (request.root != nullptr) acquisition.root = *request.root;
+		acquisition.request.root = nullptr;
+		return Predicted(request.root != nullptr && m_heap.Predict(request, acquisition.predicted), acquisition, view);
+	}
+
+	bool AcquireList(const ShaderRecompiler::IR::ImageHeapList& list, ShaderRecompiler::IR::ImageHeapView& view) override {
+		auto& acquisition    = m_acquisitions.emplace_back();
+		acquisition.list     = true;
+		acquisition.owner    = list.owner;
+		acquisition.resource = list.resource;
+		if (list.root != nullptr) acquisition.root = *list.root;
+		acquisition.values.assign(list.values.begin(), list.values.end());
+		return Predicted(list.root != nullptr && m_heap.PredictList(list, acquisition.predicted), acquisition, view);
+	}
+
+	[[nodiscard]] bool Unpredicted() const { return m_unpredicted; }
+
+private:
+	bool Predicted(bool known, const AheadHeapAcquisition& acquisition, ShaderRecompiler::IR::ImageHeapView& view) {
+		m_unpredicted = m_unpredicted || !known;
+		if (!known) {
+			// fail fast: an empty view ends the walk of this resource at once (every heap path returns on empty kinds),
+			// where "not acquired" would send the walker down the per-candidate path, interning the whole table for a
+			// result GetAhead throws away
+			view = {};
+			return true;
+		}
+		if (!acquisition.predicted.acquired) return false;
+		view = {.slots      = acquisition.predicted.slots,
+		        .slot_count = acquisition.predicted.slot_count,
+		        .kinds      = acquisition.predicted.kinds};
+		return true;
+	}
+
+	ShaderRecompiler::IR::ImageHeapSource& m_heap;
+	std::vector<AheadHeapAcquisition>&     m_acquisitions;
+	bool                                   m_unpredicted = false;
+};
 
 class ProgramLockMaybe {
 public:
@@ -1418,14 +1503,19 @@ ShaderModule PipelineCache::BuildModule(const ProgramKey&                       
 
 	const auto* stage = ShaderRecompiler::StageName(key.stage);
 	DumpShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage, key.hash, id));
+	DumpShaderDiagSpirv(key.hash, result.spirv, "compiled");
 	ValidateShaderSpirv(stage, key.hash, result.spirv, profile.maintenance8);
+	// yotei/debug-markers (graphicsTranslated.h): dump Kyty's SPIR-V, or create the module from a translation; the
+	// shader store keeps Kyty's SPIR-V either way
+	const auto translated_spirv = GraphicsTranslated::NoteModule(key.stage, key.hash, id, result.spirv);
 	ShaderModule module {
 	    .id             = id,
-	    .module         = CompileSPV(result.spirv, m_graphics.device),
+	    .module         = CompileSPV(translated_spirv.empty() ? result.spirv : translated_spirv, m_graphics.device),
 	    .info           = std::move(info),
 	    .specialization = specialization,
 	    .function_code  = {function_code.begin(), function_code.end()},
 	};
+	module.translated  = !translated_spirv.empty();
 	module.spirv_words = static_cast<uint32_t>(result.spirv.size());
 	if (key.stage == ShaderType::Vertex || key.stage == ShaderType::Local) {
 		module.vertex_formats = VertexInputFormats(*options.input_info.vertex, module.info);
@@ -1439,7 +1529,7 @@ ShaderModule PipelineCache::BuildModule(const ProgramKey&                       
 	}
 	if (!result.spirv_plain.empty()) {
 		ValidateShaderSpirv(stage, key.hash, result.spirv_plain, profile.maintenance8);
-		module.plain = MakePlainModule(module, result.spirv_plain, m_graphics.device);
+		module.plain = MakePlainModule(module, translated_spirv.empty() ? result.spirv_plain : translated_spirv, m_graphics.device);
 		EXIT_IF(module.plain == nullptr);
 	}
 #if defined(ANYPS5_KYTY)
@@ -1465,6 +1555,7 @@ std::shared_ptr<const ShaderModule> MakePlainModule(const ShaderModule&       mo
 	plain->vertex_formats  = module.vertex_formats;
 	plain->rect_parameters = module.rect_parameters;
 	plain->spirv_words     = static_cast<uint32_t>(spirv.size());
+	plain->translated      = module.translated;
 	return plain;
 }
 
@@ -1684,9 +1775,116 @@ void PipelineCache::WidenComputeVariant(const ProgramKey& key, Program& program,
 }
 #endif
 
+// yotei/debug-markers (KYTY_PROGRAM_TIMES=1): execute-side GetProgram time per shader hash (the operations the resolve
+// thread did not prepare), the top ones printed with [kyty-resolve] every 10 s
+namespace {
+struct ProgramTime {
+	uint64_t                     ns    = 0;
+	uint64_t                     calls = 0;
+	char                         stage = '?';
+	std::array<uint64_t, 3>      phase_ns {};
+	std::unordered_set<uint64_t> user_data;   // distinct user-data hashes in the window
+};
+// phases inside an execute-side GetProgram: 0 MaterializeResources, 1 FindModule (materializes too), 2 compute
+// variant serving / specialization
+thread_local std::array<uint64_t, 3> t_program_phase_ns {};
+thread_local uint32_t                t_program_timer_depth = 0;
+struct ProgramPhase {
+	uint32_t phase;
+	uint64_t start;
+	explicit ProgramPhase(uint32_t p): phase(p), start(0) {
+		if (t_program_timer_depth != 0) start = Common::SteadyNs();
+	}
+	~ProgramPhase() {
+		if (start != 0) t_program_phase_ns[phase] += Common::SteadyNs() - start;
+	}
+};
+std::mutex                                g_program_times_mutex;
+std::unordered_map<uint64_t, ProgramTime> g_program_times;
+// yotei/debug-markers (libprosperopkg-80): KYTY_AHEAD_HEAP_WALK=1 -- the resolve thread walks the SRT of image-heap
+// programs (which the execute thread materializes itself) and the execute thread reuses that walk (SrtWalker.h)
+bool HeapWalkAheadOn() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_AHEAD_HEAP_WALK");
+		return value != nullptr && value[0] == '1';
+	}();
+	return on;
+}
+
+bool ProgramTimesOn() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_PROGRAM_TIMES");
+		return value != nullptr && value[0] == '1';
+	}();
+	return on;
+}
+struct ProgramTimer {
+	uint64_t hash;
+	char     stage;
+	uint64_t start;
+	uint64_t user_data = 0;
+	ProgramTimer(uint64_t h, char s, uint64_t ud): hash(h), stage(s), start(0), user_data(ud) {
+		if (ProgramTimesOn() && t_program_timer_depth++ == 0) {
+			t_program_phase_ns = {};
+			start              = Common::SteadyNs();
+		}
+	}
+	~ProgramTimer() {
+		if (!ProgramTimesOn()) return;
+		t_program_timer_depth--;
+		if (start == 0) return;
+		const auto took = Common::SteadyNs() - start;
+		std::lock_guard lock(g_program_times_mutex);
+		auto& time = g_program_times[hash];
+		time.ns += took;
+		time.calls++;
+		time.stage = stage;
+		for (size_t i = 0; i < time.phase_ns.size(); i++) time.phase_ns[i] += t_program_phase_ns[i];
+		if (time.user_data.size() < 100000) time.user_data.insert(user_data);
+	}
+};
+}
+
+std::string TakeExecuteProgramTimes(uint64_t frames) {
+	if (!ProgramTimesOn() || frames == 0) return {};
+	std::vector<std::pair<uint64_t, ProgramTime>> times;
+	{
+		std::lock_guard lock(g_program_times_mutex);
+		times.assign(g_program_times.begin(), g_program_times.end());
+		g_program_times.clear();
+	}
+	uint64_t total = 0, total_calls = 0, total_distinct = 0;
+	for (const auto& [hash, time]: times) {
+		total += time.ns;
+		total_calls += time.calls;
+		total_distinct += time.user_data.size();
+	}
+	std::ranges::sort(times, [](const auto& a, const auto& b) { return a.second.ns > b.second.ns; });
+	std::string line = fmt::format("{:.2f} ms over {} programs, {} calls with {} distinct (program, user data) pairs; top:",
+	                               static_cast<double>(total) / 1e6 / static_cast<double>(frames), times.size(), total_calls,
+	                               total_distinct);
+	for (size_t i = 0; i < std::min<size_t>(times.size(), 14); i++) {
+		const auto& [hash, time] = times[i];
+		const auto each = [&](uint64_t ns) { return static_cast<double>(ns) / 1e3 / static_cast<double>(time.calls); };
+		line += fmt::format(" {}:{:016x} {:.2f} ms ({:.1f}/frame, {:.1f} us: mat {:.1f} find {:.1f} variant {:.1f}; {} distinct user data in {} calls)",
+		                    time.stage, hash, static_cast<double>(time.ns) / 1e6 / static_cast<double>(frames),
+		                    static_cast<double>(time.calls) / static_cast<double>(frames), each(time.ns),
+		                    each(time.phase_ns[0]), each(time.phase_ns[1]), each(time.phase_ns[2]), time.user_data.size(),
+		                    time.calls);
+	}
+	return line;
+}
+
 template <typename InputInfo>
 const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputInfo& input_info,
                                               uint32_t& push_data_cursor) {
+	const ProgramTimer program_timer {params.hash,
+	                                  std::is_same_v<InputInfo, ShaderComputeInputInfo> ? 'C'
+	                                  : std::is_same_v<InputInfo, ShaderPixelInputInfo> ? 'P'
+	                                                                                    : 'V',
+	                                  ProgramTimesOn() ? XXH3_64bits(params.user_data.data(),
+	                                                                 params.user_data_count * sizeof(params.user_data[0]))
+	                                                   : 0};
 	const auto user_data = std::span(params.user_data).first(params.user_data_count);
 	ShaderRecompiler::IR::SrtRuntime runtime {
 	    .user_data                  = user_data,
@@ -1725,6 +1923,9 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	if (m_lane_pairs) {
 		m_lookup_key.static_state.push_back(LanePairsKey);
 	}
+	if (options.stage != ShaderType::Compute && GraphicsTranslated::DumpOn()) {
+		GraphicsTranslated::NoteGuest(options.stage, params.hash, params.code, user_data);
+	}
 	auto entry = m_program_cache.find(m_lookup_key);
 	const auto bind = [&](const ShaderModule& module) {
 		input_info.stage = {.module = &module, .resources = &entry->second.resources};
@@ -1754,6 +1955,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 				materialized       = !source_changed && !cached.call_source->refresh_failed;
 			}
 			if (materialized) {
+				const ProgramPhase phase {0};
 				failed = !ShaderRecompiler::IR::MaterializeResources(cached.resource_plan, runtime, cached.resources,
 				                                                     cached.specialization);
 			}
@@ -1782,12 +1984,18 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 				return nullptr;
 			}
 			runtime.call_words = cached.call_source->call_words;
-			if (!source_changed) module = cached.FindModule<true>(runtime, push_data_cursor, failed);
+			if (!source_changed) {
+				const ProgramPhase phase {1};
+				module = cached.FindModule<true>(runtime, push_data_cursor, failed);
+			}
 #if defined(ANYPS5_KYTY)
 			specialized = !source_changed;
 #endif
 		} else {
-			module = cached.FindModule<false>(runtime, push_data_cursor, failed);
+			{
+				const ProgramPhase phase {1};
+				module = cached.FindModule<false>(runtime, push_data_cursor, failed);
+			}
 #if defined(ANYPS5_KYTY)
 			specialized = true;
 #endif
@@ -1795,6 +2003,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		if (failed) return skip_failure();
 #if defined(ANYPS5_KYTY)
 		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+			const ProgramPhase variant_phase {2};
 			const bool generic = specialized && !m_queue_only && ShaderRecompiler::IR::GenericComputeVariants();
 			if (generic && module != nullptr && ComputePipelineState(*module) != 2u) {
 				if (auto* served = ServeComputeVariant(cached, push_data_cursor, module, 2u)) return bind(*served);
@@ -2774,10 +2983,18 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 	}
 	key.hash            = params.hash;
 	key.user_data_count = params.user_data_count;
+	// yotei/debug-markers (graphicsTranslated.h): most draws resolve here, not in GetProgram
+	if (key.stage != ShaderType::Compute && GraphicsTranslated::DumpOn()) {
+		GraphicsTranslated::NoteGuest(key.stage, params.hash, params.code,
+		                              std::span(params.user_data).first(params.user_data_count));
+	}
 	BuildStageStaticKey(input_info, key.static_state);
 	AppendNativeRayTracingKey(key.stage, key.static_state);
-	const bool unlocked = t_ahead_unlocked;
-	Program*   program  = nullptr;
+	const bool unlocked   = t_ahead_unlocked;
+	const bool heap_ahead = m_image_heap != nullptr && AheadImageHeapOn();
+	Program*   program    = nullptr;
+	bool       heap_used  = false;
+	bool       prewalk    = false;
 	{
 		const ProgramLockMaybe lock(m_program_lock, unlocked);
 		const auto             entry = m_program_cache.find(key);
@@ -2793,20 +3010,58 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 			QueueCompile(key, params, input_info, push_data_cursor, nullptr);
 #endif
 		}
+		heap_used = entry != m_program_cache.end() &&
+		            std::ranges::any_of(entry->second.modules,
+		                                [](const ShaderModule& module) { return module.info.info.uses_image_heap; });
 		const auto refusal =
 		    entry == m_program_cache.end()                ? AheadRefusal::Compiling
 		    : ahead.stages == ProgramResolution::MaxStages || entry->second.skip_dispatch ? AheadRefusal::Shape
 		    : entry->second.call_source                   ? AheadRefusal::Calls
-		    : std::ranges::any_of(entry->second.modules,
-		                          [](const ShaderModule& module) { return module.info.info.uses_image_heap; })
-		        ? AheadRefusal::ImageHeap
-		        : AheadRefusal::None;
-		if (refusal != AheadRefusal::None) {
+		    : heap_used && !heap_ahead                    ? AheadRefusal::ImageHeap
+		                                                  : AheadRefusal::None;
+#if defined(ANYPS5_KYTY)
+		// KYTY_AHEAD_HEAP_WALK: an image-heap program, and every later stage of an operation that has one, is only walked
+		// here; the execute thread materializes it on that walk (SrtWalker.h PrewalkedSrt)
+		prewalk = HeapWalkAheadOn() && ahead.prewalk_count < ProgramResolution::MaxStages &&
+		          (refusal == AheadRefusal::ImageHeap || (refusal == AheadRefusal::None && ahead.prewalk_mode));
+#endif
+		if (refusal != AheadRefusal::None && !prewalk) {
 			ahead.reads.Fail(refusal);
 			return nullptr;
 		}
 		program = &entry->second;
 	}
+#if defined(ANYPS5_KYTY)
+	if (prewalk) {
+		const auto index = ahead.prewalk_count;
+		auto&      walk  = ahead.prewalks[index];
+		ahead.reads.SetStage(index, &program->resource_plan);
+		const auto walk_pending_write = t_ahead_guest_writes.writes.empty() ? nullptr : AheadPendingWrite;
+		ShaderRecompiler::IR::SrtRuntime walk_runtime {
+		    .user_data                  = std::span(params.user_data).first(params.user_data_count),
+		    .shader_base                = params.Base(),
+		    .userdata                   = &ahead.reads,
+		    .read_specialization_memory = ReadAheadStrict,
+		    .record_load                = RecordAheadLoad,
+		    .record_loads               = RecordAheadLoads,
+		    .gpu_produced               = AheadGpuProduced,
+		    .pending_write              = walk_pending_write,
+		};
+		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+			walk_runtime.workgroup_counts      = input_info.workgroup_counts;
+			walk_runtime.indirect_args_address = input_info.indirect_args_address;
+			walk_runtime.runtime_stride        = RuntimeStride(params.hash);
+		}
+		t_ahead_unread_load = false;
+		if (!ShaderRecompiler::IR::WalkSrtAhead(program->resource_plan, walk_runtime, walk) || ahead.reads.Failed()) {
+			if (!ahead.reads.Failed()) ahead.reads.Fail(AheadRefusal::ImageHeap);
+			return nullptr;
+		}
+		ahead.prewalk_count++;
+		ahead.prewalk_mode = true;
+		return nullptr;
+	}
+#endif
 	const auto stage_index    = ahead.stages++;
 	auto&      resources      = ahead.resources[stage_index];
 	auto&      specialization = ahead.specializations[stage_index];
@@ -2835,8 +3090,20 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 	ShaderRecompiler::IR::SrtDeferredLoadsOfThread().clear();
 	ShaderRecompiler::IR::SrtAroundLoadsOfThread().clear();
 #endif
-	if (!ShaderRecompiler::IR::MaterializeResources(program->resource_plan, runtime, resources,
-	                                                specialization)) {
+	std::optional<AheadImageHeap> heap;
+	if (heap_ahead && heap_used) {
+		heap.emplace(*m_image_heap, ahead.heap);
+		runtime.image_heap = &*heap;
+	}
+	const bool materialized =
+	    ShaderRecompiler::IR::MaterializeResources(program->resource_plan, runtime, resources, specialization);
+	if (heap && heap->Unpredicted()) {
+		(void)ShaderRecompiler::IR::TakeMaterializeFailLine();
+		ahead.reads.Fail(AheadRefusal::ImageHeap);
+		return nullptr;
+	}
+	if (!materialized) {
+		NoteAheadMaterializeRefusal(ShaderRecompiler::IR::TakeMaterializeFailLine());
 		ahead.reads.Fail(AheadRefusal::Materialize);
 		return nullptr;
 	}
@@ -2864,7 +3131,7 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 	if (module == modules.end() && program->ShareModule(specialization, resources, push_data_cursor, false)) {
 		module = modules.end() - 1;
 	}
-	if (module != modules.end() && module->info.info.uses_image_heap) {
+	if (module != modules.end() && module->info.info.uses_image_heap && !heap_ahead) {
 		ahead.reads.Fail(AheadRefusal::ImageHeap);
 		return nullptr;
 	}

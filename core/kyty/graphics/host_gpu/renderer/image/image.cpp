@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <fmt/format.h>
 #include <xxhash.h>
@@ -132,10 +133,68 @@ static bool AttachmentKeepsShaderRead(vk::ImageLayout layout, vk::AccessFlags2 a
 	       (access ^ destination_access) == vk::AccessFlagBits2::eShaderRead;
 }
 
+// yotei/debug-markers ceiling switch (unsafe, diagnostics only): KYTY_RELAX_IMAGE_BARRIERS=1 drops image barriers that
+// keep the layout (pure memory dependencies: write-after-write, read-after-write, access changes), to measure what the
+// per-binding barriers cost on the GPU. Layout transitions stay, so the state tracking stays valid.
+static bool RelaxImageBarriers() {
+	static const bool relaxed = [] {
+		const char* value = std::getenv("KYTY_RELAX_IMAGE_BARRIERS");
+		return value != nullptr && value[0] == '1';
+	}();
+	return relaxed;
+}
+
+static void NoteRelaxedImageBarrier() {
+	static std::atomic<uint64_t> skipped {0};
+	static std::atomic<int64_t>  last_log {0};
+	const auto                   total = skipped.fetch_add(1, std::memory_order_relaxed) + 1;
+	const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+	                        std::chrono::steady_clock::now().time_since_epoch()).count();
+	int64_t seen = last_log.load(std::memory_order_relaxed);
+	if (now - seen >= 10 && last_log.compare_exchange_strong(seen, now)) {
+		Log::WriteToConsoleAndLog(fmt::format("[kyty-relax] image barriers kept out so far: {}\n", total));
+	}
+}
+
+void Image::UseOnLane(bool modifies) {
+	const auto current = m_scheduler.CurrentTick();
+	const auto lane    = TickLane(current);
+	// the whole open command buffer waits: the image may be part of an operation being recorded
+	if (m_lane_write_tick != 0 && TickLane(m_lane_write_tick) != lane && !m_scheduler.IsFree(m_lane_write_tick)) {
+		m_scheduler.WaitOnLane(m_lane_write_tick, false);
+	}
+	if (modifies) {
+		for (uint32_t other = 0; other < MaxLanes; other++) {
+			const auto tick = m_lane_uses.ticks[other];
+			if (other != lane && tick != 0 && !m_scheduler.IsFree(tick)) {
+				m_scheduler.WaitOnLane(tick, false);
+			}
+		}
+		m_lane_uses       = {};
+		m_lane_write_tick = current;
+	}
+	m_lane_uses.Add(current);
+}
+
 Image::Barriers Image::GetBarriers(vk::ImageLayout                      destination_layout,
                                    vk::AccessFlags2                     destination_access,
                                    vk::PipelineStageFlags2              destination_stage,
                                    std::optional<ImageSubresourceRange> range) {
+	auto barriers = GetBarriersLocal(destination_layout, destination_access, destination_stage, range);
+	if (m_scheduler.LaneCount() > 1) {
+		constexpr vk::AccessFlags2 Writes =
+		    vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eShaderStorageWrite |
+		    vk::AccessFlagBits2::eColorAttachmentWrite | vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
+		    vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eHostWrite | vk::AccessFlagBits2::eMemoryWrite;
+		UseOnLane(!barriers.empty() || static_cast<bool>(destination_access & Writes));
+	}
+	return barriers;
+}
+
+Image::Barriers Image::GetBarriersLocal(vk::ImageLayout                      destination_layout,
+                                        vk::AccessFlags2                     destination_access,
+                                        vk::PipelineStageFlags2              destination_stage,
+                                        std::optional<ImageSubresourceRange> range) {
 	constexpr vk::AccessFlags2 WriteAccess =
 	    vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eShaderStorageWrite |
 	    vk::AccessFlagBits2::eColorAttachmentWrite |
@@ -183,6 +242,12 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 					subresource_state.pl_stage |= destination_stage;
 					continue;
 				}
+				if (RelaxImageBarriers() && subresource_state.layout == destination_layout &&
+				    (subresource_state.access_mask != destination_access || repeated_write)) {
+					NoteRelaxedImageBarrier();
+					subresource_state = {destination_stage, destination_access, destination_layout};
+					continue;
+				}
 				if (subresource_state.layout != destination_layout ||
 				    subresource_state.access_mask != destination_access || repeated_write) {
 					vk::ImageMemoryBarrier2 barrier {};
@@ -222,6 +287,11 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 		                              destination_access)) {
 			state.access_mask |= destination_access;
 			state.pl_stage |= destination_stage;
+			return {};
+		}
+		if (RelaxImageBarriers() && state.layout == destination_layout) {
+			NoteRelaxedImageBarrier();
+			state = {destination_stage, destination_access, destination_layout};
 			return {};
 		}
 

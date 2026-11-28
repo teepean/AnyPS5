@@ -1889,6 +1889,13 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0, push_dwords * sizeof(uint32_t),
 		                        push_data.dwords.data());
 	if (!same_index) vk_buffer.bindIndexBuffer(indices.first->Handle(), indices.second, index_type);
+	const bool debug_marker = DebugMarkersEnabled();
+	if (debug_marker) {
+		const bool has_pixel = stages > 1 && pair.programs[1] != nullptr;
+		vk_buffer.beginDebugLabel(has_pixel ? "tps" : "tvs",
+		                          has_pixel ? pair.programs[1]->shader_hash : pair.programs[0]->shader_hash,
+		                          nullptr, m_guest_marker);
+	}
 	if (direct != nullptr && !vertex_arguments) {
 		const auto& vertex = *pair.programs[0];
 		const auto  word   = [&](int32_t sgpr) {
@@ -1913,6 +1920,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 			vk_buffer.drawIndexedIndirect(arguments[group].first->Handle(), arguments[group].second, group_sizes[group],
 			                              static_cast<uint32_t>(stride));
 	}
+	if (debug_marker) vk_buffer.endDebugLabel();
 	if (writes) {
 		m_context.GetCommandScheduler().EndRendering();
 		ShaderWriteBarrier(vk_buffer, vk::PipelineStageFlagBits::eVertexShader | vk::PipelineStageFlagBits::eFragmentShader);

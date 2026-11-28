@@ -1,10 +1,12 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_BUFFERCACHE_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_BUFFERCACHE_H_
 
+#include <unordered_set>
 #include "common/abi.h"
 #include "common/common.h"
 #include "common/lruCache.h"
 #include "common/slotVector.h"
+#include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
@@ -100,6 +102,10 @@ public:
 	[[nodiscard]] static bool CommandMemoryInPlaceRequested() noexcept { return InPlaceMemory::Requested(); }
 	[[nodiscard]] bool        ServesInPlace(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] uint64_t    InPlaceGpuWriteTick(uint64_t vaddr, uint64_t size) const;
+	// KYTY_KEEP_BUSY_ONCE=1: upload generations (execute thread)
+	[[nodiscard]] static bool KeepBusyOnce() noexcept;
+	static void               NewUploadGeneration() noexcept;
+	static void               NoteOperationGeneration(uint64_t submit_id, bool sync) noexcept;
 	[[nodiscard]] uint64_t    InPlaceGpuWriteBytesTick(uint64_t vaddr, uint64_t size) const;
 	[[nodiscard]] bool        DeferredLabelPending(uint64_t vaddr, uint64_t size) const;
 	void                      NoteInPlaceGpuWrite(uint64_t vaddr, uint64_t size);
@@ -136,6 +142,7 @@ public:
 	static void            LogReadbackSummary();
 	static void            LogWriteBlockSummary();
 	static void            NoteStagedCommandProcessorRead();
+	[[nodiscard]] uint32_t UploadSyncPass() const;
 	[[nodiscard]] Buffer&  GetBuffer(BufferId id) { return m_slot_buffers[id]; }
 	[[nodiscard]] BufferId FindBuffer(uint64_t vaddr, uint64_t size);
 	void CacheFaultedMemory(uint64_t vaddr, uint64_t size);
@@ -174,6 +181,9 @@ public:
 	                bool src_gds);
 	void ScheduleCopyFeedback(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionRegistered(uint64_t vaddr, uint64_t size);
+	// yotei/debug-markers: a pure query (no buffer creation, no exit on bad input): the whole range lies in one cached
+	// buffer, so the BDA page table maps it; false for an invalid guest range
+	[[nodiscard]] bool IsRangeResident(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool HasGpuDirtyBytes(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool HasTrackedGpuDirtyBytes(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionTrackedGpuModified(uint64_t vaddr, uint64_t size);
@@ -185,6 +195,8 @@ public:
 	static void NoteReplayAfterReadback(bool replayed) noexcept;
 	void        WaitReadbackRelease();
 	[[nodiscard]] bool WriteAroundGpuWrites(uint64_t vaddr, const void* data, uint64_t size);
+	// sr64-9f: some page of the range was ever written by the GPU (sticky)
+	[[nodiscard]] bool EverGpuWritten(uint64_t vaddr, uint64_t size) const { return m_memory_tracker.EverGpuWritten(vaddr, size); }
 	[[nodiscard]] bool MayBeGpuModified(uint64_t vaddr, uint64_t size) const {
 		return m_memory_tracker.MayBeGpuModified(vaddr, size) || InPlaceGpuWriteTick(vaddr, size) != 0;
 	}
@@ -281,6 +293,7 @@ public:
 	void EndIndirectWrites() noexcept { m_indirect_writes_pending.fetch_sub(1, std::memory_order_acq_rel); }
 	void NoteDeviceAddressUse() noexcept {
 		m_device_address_pending = true;
+		m_bda_writes_since_scan  = true;
 		if (m_device_address_hot != 0 &&
 		    m_readback_count - m_device_address_hot < HotReadbackLifetime) {
 			m_flush_requested = true;
@@ -336,6 +349,7 @@ private:
 	void               ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] uint64_t ReadAheadSize(const Buffer& buffer, uint64_t vaddr, uint64_t size) const;
 	void ReadMemoryAsync(uint64_t vaddr, uint64_t size, bool is_write, bool guest_fault);
+	void ReadMemoryOnGpuThread(uint64_t vaddr, uint64_t size, bool is_write, bool guest_fault);
 	void ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_write, bool guest_fault, bool command_processor);
 	[[nodiscard]] uint64_t InFlightReadbackTick(uint64_t begin, uint64_t end) const;
 	void ReleaseReadback(uint64_t vaddr, uint64_t size, uint64_t pages_begin, uint64_t pages_end,
@@ -384,10 +398,15 @@ private:
 	void NoteReadbackWait(uint64_t begin, uint64_t end, bool device_address, bool drained);
 	[[nodiscard]] bool TakeFlushRequest();
 
+	// GPU write ticks per byte range: the tick (lane-tagged) of the newest GPU write. With lanes (KYTY_LANES) a write
+	// of another lane over bytes whose write is still pending keeps the older tick in m_superseded, so a reader waits
+	// for both lanes.
 	class WriteTicks {
 	public:
-		void Assign(uint64_t begin, uint64_t end, uint64_t tick);
+		void Assign(uint64_t begin, uint64_t end, uint64_t tick, const MasterSemaphore& master);
 		[[nodiscard]] uint64_t Latest(uint64_t begin, uint64_t end) const;
+		// the newest write per lane over [begin, end); unknown when a byte of the range has no record
+		[[nodiscard]] LaneTicks LatestLanes(uint64_t begin, uint64_t end, bool& unknown) const;
 
 	private:
 		struct Range {
@@ -395,6 +414,12 @@ private:
 			uint64_t tick = 0;
 		};
 		std::map<uint64_t, Range> m_ranges;
+		struct Superseded {
+			uint64_t begin = 0;
+			uint64_t end   = 0;
+			uint64_t tick  = 0;
+		};
+		std::vector<Superseded> m_superseded;
 		struct Recent {
 			uint64_t begin = 0;
 			uint64_t end   = 0;
@@ -461,10 +486,30 @@ private:
 		uint64_t begin = 0;
 		uint64_t end   = 0;
 		uint64_t tick  = 0;
+		// readback-queue copies: set once the copy's bytes are in the backing (another reader waits for this
+		// instead of the graphics tick the entry is ordered at)
+		std::shared_ptr<std::atomic<bool>> published;
 	};
+	// the published flags of the in-flight readbacks over [begin, end) if all of them are readback-queue copies
+	[[nodiscard]] bool InFlightReadbacksPublishable(uint64_t begin, uint64_t end,
+	                                                std::vector<std::shared_ptr<std::atomic<bool>>>& flags) const;
 	std::vector<InFlightReadback>                     m_inflight_readbacks;
-	uint64_t                                          m_device_address_tick    = 0;
+	LaneTicks                                         m_device_address_ticks;   // newest device-address write per lane
 	bool                                              m_device_address_pending = false;
+	// KYTY_BDA_WRITE_TRACK=1: device-address writes are learned from the write bitmap at every GC that follows one and marked
+	// GPU-modified (unless CPU-dirty); pages ever written that way are re-marked at the next device-address-writing dispatch
+	// after a readback released them, so their bytes are never readable unprotected while the GPU may rewrite them
+	bool                                              m_bda_writes_since_scan = false;
+	std::unordered_set<uint64_t>                      m_bda_pages;
+	std::unordered_set<uint64_t>                      m_bda_released;
+
+public:
+	[[nodiscard]] static bool BdaWriteTrackOn() noexcept;
+	[[nodiscard]] bool        TakeBdaWritesSinceScan() noexcept { return std::exchange(m_bda_writes_since_scan, false); }
+	void                      NoteBdaWrittenPages(std::span<const uint64_t> pages);
+	void                      PremarkBdaPages();
+
+private:
 	struct HotReadback {
 		uint64_t begin    = 0;
 		uint64_t end      = 0;
@@ -498,7 +543,7 @@ private:
 		std::vector<vk::BufferCopy>        copies;
 		uint64_t                           buffer_address = 0;
 		uint64_t                           total_size     = 0;
-		uint64_t                           needed   = 0;
+		LaneTicks                          needed;
 		uint64_t                           recorded = 0;
 		std::shared_ptr<std::atomic<bool>> published;
 		struct Follower {
@@ -514,6 +559,8 @@ private:
 		uint64_t tick       = 0;
 		uint64_t dirty_tick = 0;
 		uint64_t last_use   = 0;
+		// KYTY_LANES: the newest write of a lane other than 0 (mirror copies are recorded on lane 0 only, after it)
+		uint64_t foreign_tick = 0;
 	};
 	static constexpr uint64_t MirrorLineSize      = 64;
 	static constexpr uint64_t MirrorMaxRead       = 256;
@@ -607,7 +654,14 @@ private:
 	std::vector<uint64_t>                      m_region_forces;
 	void NoteUpload(uint64_t address, uint64_t bytes) noexcept {
 		if (m_copy_feedback_entries != 0) InvalidateCopyFeedback(address, bytes);
+		NoteLaneUpload(address, bytes);
 	}
+	// KYTY_LANES: Kyty's own writes into cached buffers (uploads of CPU data) are recorded on one lane; another lane
+	// that finds the bytes clean waits for that lane's tick first
+	WriteTicks m_upload_ticks;
+	void       NoteLaneUpload(uint64_t address, uint64_t bytes) noexcept;
+	void       WaitForOtherLaneUploads(uint64_t vaddr, uint64_t size);
+	void       NoteLaneRegistration();
 	std::vector<uint64_t>                      m_synced_region_epochs;
 	std::vector<std::pair<uint64_t, uint64_t>> m_sync_regions;
 	void CollectSpanBuffers(uint64_t span, uint64_t bytes, std::vector<Buffer*>& buffers,

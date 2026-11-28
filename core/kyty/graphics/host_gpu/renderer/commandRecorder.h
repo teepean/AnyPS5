@@ -6,7 +6,14 @@
 #include "common/spscQueue.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
+#include <iterator>
+#include <source_location>
+#include <string>
+#include <atomic>
+#include <array>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -17,6 +24,35 @@
 namespace Libs::Graphics {
 
 class CommandChunkQueue;
+
+// yotei/debug-markers: Vulkan commands recorded per type (printed as [kyty-commands] with [kyty-barriers]).
+inline constexpr const char* CmdCounterNames[] = {"pipelineBarrier2", "bindPipeline", "pushDescriptorSetKHR", "beginRendering", "endRendering", "beginQuery", "endQuery", "copyQueryPoolResults", "dispatch", "clearAttachments", "beginConditionalRenderingEXT", "endConditionalRenderingEXT", "dispatchBase", "dispatchIndirect", "draw", "drawIndexed", "drawIndirect", "drawIndexedIndirect", "drawIndirectCount", "drawIndexedIndirectCount", "drawMeshTasksEXT", "bindIndexBuffer", "copyImage", "resolveImage", "copyImageToBuffer", "copyBufferToImage", "fillBuffer", "clearColorImage", "clearDepthStencilImage", "setLineWidth", "setBlendConstants", "setDepthTestEnable", "setDepthWriteEnable", "setDepthCompareOp", "setDepthBiasEnable", "setDepthBias", "setCullMode", "setFrontFace", "setDepthBoundsTestEnable", "setDepthBounds", "setStencilTestEnable", "setStencilOp", "setStencilCompareMask", "setStencilWriteMask", "setStencilReference", "setAttachmentFeedbackLoopEnableEXT", "pipelineBarrier", "bindDescriptorSets", "pushDescriptorSetWithTemplateKHR", "pushConstants", "bindVertexBuffers2", "copyBuffer", "blitImage", "setViewport", "setScissor", "setViewportWithCount", "setScissorWithCount", "skippedBindPipeline", "skippedBindIndexBuffer"};
+inline std::atomic<uint64_t> g_cmd_counts[std::size(CmdCounterNames)] {};
+inline void CmdCounter(size_t index) noexcept { g_cmd_counts[index].fetch_add(1, std::memory_order_relaxed); }
+// yotei/debug-markers (KYTY_BARRIER_SITES=1): pipeline barrier calls per source call site and their barrier entries,
+// printed after [kyty-commands] (BarrierSitesReport)
+[[nodiscard]] bool BarrierSitesOn();
+void               NoteBarrierSite(const std::source_location& site, uint32_t entries);
+[[nodiscard]] std::string BarrierSitesReport(double frames);
+[[nodiscard]] inline bool SkipRedundantBinds() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_SKIP_REDUNDANT_BINDS");
+		return value != nullptr && value[0] == '1';
+	}();
+	return on;
+}
+
+// KYTY_DEBUG_MARKERS=1: every guest draw and dispatch is wrapped in a VK_EXT_debug_utils label named
+// after its shader hash ("cs <hash>", "ps <hash>"), so GPU Trace can break a frame down per shader.
+// Off by default; needs the debug utils instance extension, which Kyty enables when it is offered.
+[[nodiscard]] inline bool DebugMarkersEnabled() {
+	static const bool requested = [] {
+		const char* value = std::getenv("KYTY_DEBUG_MARKERS");
+		return value != nullptr && value[0] == '1' && value[1] == '\0';
+	}();
+	return requested && VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdBeginDebugUtilsLabelEXT != nullptr &&
+	       VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdEndDebugUtilsLabelEXT != nullptr;
+}
 
 class CommandStream {
 public:
@@ -50,6 +86,20 @@ public:
 
 	CommandStream() = default;
 	explicit CommandStream(CommandChunkQueue* output): m_output(output) {}
+	// yotei/debug-markers: bound state of the command buffer being recorded (KYTY_SKIP_REDUNDANT_BINDS=1); reset at
+	// every submit entry, since the record thread starts a new command buffer after it.
+	vk::Pipeline   bound_pipeline[2] {};
+	vk::Buffer     bound_index_buffer {};
+	vk::DeviceSize bound_index_offset = 0;
+	vk::IndexType  bound_index_type   = vk::IndexType::eUint16;
+	// KYTY_LANES: the stream is replayed into command buffers of a compute-only queue family
+	void               SetComputeOnly(bool compute_only) noexcept { m_compute_only = compute_only; }
+	[[nodiscard]] bool ComputeOnly() const noexcept { return m_compute_only; }
+	void           ResetBoundState() noexcept {
+		bound_pipeline[0]  = nullptr;
+		bound_pipeline[1]  = nullptr;
+		bound_index_buffer = nullptr;
+	}
 	~CommandStream() = default;
 	KYTY_CLASS_NO_COPY(CommandStream);
 
@@ -123,6 +173,7 @@ public:
 	}
 
 private:
+	bool m_compute_only = false;
 	void* Allocate(size_t bytes) {
 		bytes = RoundUp(bytes);
 		Reserve(bytes);
@@ -193,16 +244,34 @@ public:
 	                     vk::DependencyFlags dependency, uint32_t memory_count,
 	                     const vk::MemoryBarrier* memory, uint32_t buffer_count,
 	                     const vk::BufferMemoryBarrier* buffers, uint32_t image_count,
-	                     const vk::ImageMemoryBarrier* images) const;
-	void pipelineBarrier2(const vk::DependencyInfo& dependency) const;
-	void pipelineBarrier2(const vk::DependencyInfo* dependency) const {
-		pipelineBarrier2(*dependency);
+	                     const vk::ImageMemoryBarrier* images,
+	                     std::source_location site = std::source_location::current()) const;
+	void pipelineBarrier2(const vk::DependencyInfo& dependency,
+	                      std::source_location site = std::source_location::current()) const;
+	// (the pointer form used to count each call twice: once here and once in the reference form)
+	void pipelineBarrier2(const vk::DependencyInfo* dependency,
+	                      std::source_location site = std::source_location::current()) const {
+		pipelineBarrier2(*dependency, site);
 	}
 
 	void bindPipeline(vk::PipelineBindPoint bind_point, vk::Pipeline pipeline) const {
+		CmdCounter(1);
 		if (m_stream == nullptr) {
 			m_direct.bindPipeline(bind_point, pipeline);
 			return;
+		}
+		if (bind_point == vk::PipelineBindPoint::eGraphics || bind_point == vk::PipelineBindPoint::eCompute) {
+			const bool compute = bind_point == vk::PipelineBindPoint::eCompute;
+			auto&      bound   = m_stream->bound_pipeline[compute ? 1 : 0];
+			if (bound == pipeline) {
+				if (SkipRedundantBinds()) {
+					CmdCounter(57);
+					return;
+				}
+			} else {
+				internalMark(compute ? "k-pso-c" : "k-pso-g");   // the pipeline really changes
+				bound = pipeline;
+			}
 		}
 		m_stream->Record([=](vk::CommandBuffer c) { c.bindPipeline(bind_point, pipeline); });
 	}
@@ -215,6 +284,7 @@ public:
 	                          const vk::WriteDescriptorSet* writes) const;
 	void pushDescriptorSetKHR(vk::PipelineBindPoint bind_point, vk::PipelineLayout layout,
 	                          uint32_t set, vk::ArrayProxy<const vk::WriteDescriptorSet> const& writes) const {
+		CmdCounter(2);
 		pushDescriptorSetKHR(bind_point, layout, set, writes.size(), writes.data());
 	}
 	void pushConstants(vk::PipelineLayout layout, vk::ShaderStageFlags stages, uint32_t offset,
@@ -224,16 +294,23 @@ public:
 	                                      size_t size) const;
 
 	void beginRendering(const vk::RenderingInfo& rendering) const;
-	void beginRendering(const vk::RenderingInfo* rendering) const { beginRendering(*rendering); }
+	void GraphicsOnly(const char* command) const;
+	void beginRendering(const vk::RenderingInfo* rendering) const {
+		CmdCounter(3); beginRendering(*rendering); }
 	void endRendering() const {
+		CmdCounter(4);
 		if (m_stream == nullptr) {
 			m_direct.endRendering();
 			return;
 		}
 		m_stream->Record([](vk::CommandBuffer c) { c.endRendering(); });
+		internalMark("k-rp-end");
 	}
+	// KYTY_DEBUG_INTERNAL_LABELS=1: a zero-length label that marks a command inside the current operation.
+	void internalMark(const char* name) const;
 
 	void beginQuery(vk::QueryPool pool, uint32_t query, vk::QueryControlFlags flags) const {
+		CmdCounter(5);
 		if (m_stream == nullptr) {
 			m_direct.beginQuery(pool, query, flags);
 			return;
@@ -241,6 +318,7 @@ public:
 		m_stream->Record([=](vk::CommandBuffer c) { c.beginQuery(pool, query, flags); });
 	}
 	void endQuery(vk::QueryPool pool, uint32_t query) const {
+		CmdCounter(6);
 		if (m_stream == nullptr) {
 			m_direct.endQuery(pool, query);
 			return;
@@ -251,6 +329,7 @@ public:
 	void copyQueryPoolResults(vk::QueryPool pool, uint32_t first, uint32_t count, vk::Buffer buffer,
 	                          vk::DeviceSize offset, vk::DeviceSize stride,
 	                          vk::QueryResultFlags flags) const {
+		CmdCounter(7);
 		if (m_stream == nullptr) {
 			m_direct.copyQueryPoolResults(pool, first, count, buffer, offset, stride, flags);
 			return;
@@ -260,7 +339,36 @@ public:
 		});
 	}
 
+	// Debug label around one guest draw or dispatch, named "<kind> <shader hash>", for GPU profilers
+	// (Nsight Graphics GPU Trace ranges). Callers check DebugMarkersEnabled() first.
+	void beginDebugLabel(const char* kind, uint64_t shader_hash, const char* detail = nullptr,
+	                     const char* marker = nullptr) const {
+		std::array<char, 192> name {};
+		std::snprintf(name.data(), name.size(), "%s %016llx%s%s%s%s", kind,
+		              static_cast<unsigned long long>(shader_hash), detail != nullptr ? " " : "",
+		              detail != nullptr ? detail : "", marker != nullptr ? " | " : "",
+		              marker != nullptr ? marker : "");
+		const auto record = [name](vk::CommandBuffer c) {
+			vk::DebugUtilsLabelEXT label {};
+			label.pLabelName = name.data();
+			c.beginDebugUtilsLabelEXT(label);
+		};
+		if (m_stream == nullptr) {
+			record(m_direct);
+			return;
+		}
+		m_stream->Record(record);
+	}
+	void endDebugLabel() const {
+		if (m_stream == nullptr) {
+			m_direct.endDebugUtilsLabelEXT();
+			return;
+		}
+		m_stream->Record([](vk::CommandBuffer c) { c.endDebugUtilsLabelEXT(); });
+	}
+
 	void dispatch(uint32_t x, uint32_t y, uint32_t z) const {
+		CmdCounter(8);
 		if (m_stream == nullptr) {
 			m_direct.dispatch(x, y, z);
 			return;
@@ -269,6 +377,7 @@ public:
 	}
 	void clearAttachments(uint32_t attachment_count, const vk::ClearAttachment* attachments,
 	                      uint32_t rect_count, const vk::ClearRect* rects) const {
+		CmdCounter(9);
 		if (m_stream == nullptr) {
 			m_direct.clearAttachments(attachment_count, attachments, rect_count, rects);
 			return;
@@ -282,6 +391,7 @@ public:
 		});
 	}
 	void beginConditionalRenderingEXT(const vk::ConditionalRenderingBeginInfoEXT* info) const {
+		CmdCounter(10);
 		if (m_stream == nullptr) {
 			m_direct.beginConditionalRenderingEXT(info);
 			return;
@@ -290,6 +400,7 @@ public:
 		m_stream->Record([=](vk::CommandBuffer c) { c.beginConditionalRenderingEXT(&copy); });
 	}
 	void endConditionalRenderingEXT() const {
+		CmdCounter(11);
 		if (m_stream == nullptr) {
 			m_direct.endConditionalRenderingEXT();
 			return;
@@ -298,6 +409,7 @@ public:
 	}
 	void dispatchBase(uint32_t base_x, uint32_t base_y, uint32_t base_z, uint32_t x, uint32_t y,
 	                  uint32_t z) const {
+		CmdCounter(12);
 		if (m_stream == nullptr) {
 			m_direct.dispatchBase(base_x, base_y, base_z, x, y, z);
 			return;
@@ -306,6 +418,7 @@ public:
 		    [=](vk::CommandBuffer c) { c.dispatchBase(base_x, base_y, base_z, x, y, z); });
 	}
 	void dispatchIndirect(vk::Buffer buffer, vk::DeviceSize offset) const {
+		CmdCounter(13);
 		if (m_stream == nullptr) {
 			m_direct.dispatchIndirect(buffer, offset);
 			return;
@@ -314,6 +427,7 @@ public:
 	}
 	void draw(uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
 	          uint32_t first_instance) const {
+		CmdCounter(14);
 		if (m_stream == nullptr) {
 			m_direct.draw(vertex_count, instance_count, first_vertex, first_instance);
 			return;
@@ -324,6 +438,7 @@ public:
 	}
 	void drawIndexed(uint32_t index_count, uint32_t instance_count, uint32_t first_index,
 	                 int32_t vertex_offset, uint32_t first_instance) const {
+		CmdCounter(15);
 		if (m_stream == nullptr) {
 			m_direct.drawIndexed(index_count, instance_count, first_index, vertex_offset,
 			                     first_instance);
@@ -335,6 +450,7 @@ public:
 	}
 	void drawIndirect(vk::Buffer buffer, vk::DeviceSize offset, uint32_t draw_count,
 	                  uint32_t stride) const {
+		CmdCounter(16);
 		if (m_stream == nullptr) {
 			m_direct.drawIndirect(buffer, offset, draw_count, stride);
 			return;
@@ -344,6 +460,7 @@ public:
 	}
 	void drawIndexedIndirect(vk::Buffer buffer, vk::DeviceSize offset, uint32_t draw_count,
 	                         uint32_t stride) const {
+		CmdCounter(17);
 		if (m_stream == nullptr) {
 			m_direct.drawIndexedIndirect(buffer, offset, draw_count, stride);
 			return;
@@ -354,6 +471,7 @@ public:
 	void drawIndirectCount(vk::Buffer buffer, vk::DeviceSize offset, vk::Buffer count_buffer,
 	                       vk::DeviceSize count_offset, uint32_t max_draw_count,
 	                       uint32_t stride) const {
+		CmdCounter(18);
 		if (m_stream == nullptr) {
 			m_direct.drawIndirectCount(buffer, offset, count_buffer, count_offset, max_draw_count,
 			                           stride);
@@ -366,6 +484,7 @@ public:
 	void drawIndexedIndirectCount(vk::Buffer buffer, vk::DeviceSize offset,
 	                              vk::Buffer count_buffer, vk::DeviceSize count_offset,
 	                              uint32_t max_draw_count, uint32_t stride) const {
+		CmdCounter(19);
 		if (m_stream == nullptr) {
 			m_direct.drawIndexedIndirectCount(buffer, offset, count_buffer, count_offset,
 			                                  max_draw_count, stride);
@@ -377,6 +496,7 @@ public:
 		});
 	}
 	void drawMeshTasksEXT(uint32_t x, uint32_t y, uint32_t z) const {
+		CmdCounter(20);
 		if (m_stream == nullptr) {
 			m_direct.drawMeshTasksEXT(x, y, z);
 			return;
@@ -388,9 +508,20 @@ public:
 	                        const vk::DeviceSize* offsets, const vk::DeviceSize* sizes,
 	                        const vk::DeviceSize* strides) const;
 	void bindIndexBuffer(vk::Buffer buffer, vk::DeviceSize offset, vk::IndexType type) const {
+		CmdCounter(21);
 		if (m_stream == nullptr) {
 			m_direct.bindIndexBuffer(buffer, offset, type);
 			return;
+		}
+		if (SkipRedundantBinds()) {
+			if (m_stream->bound_index_buffer == buffer && m_stream->bound_index_offset == offset &&
+			    m_stream->bound_index_type == type) {
+				CmdCounter(58);
+				return;
+			}
+			m_stream->bound_index_buffer = buffer;
+			m_stream->bound_index_offset = offset;
+			m_stream->bound_index_type   = type;
 		}
 		m_stream->Record([=](vk::CommandBuffer c) { c.bindIndexBuffer(buffer, offset, type); });
 	}
@@ -403,6 +534,7 @@ public:
 	void copyImage(vk::Image source, vk::ImageLayout source_layout, vk::Image destination,
 	               vk::ImageLayout destination_layout,
 	               vk::ArrayProxy<const vk::ImageCopy> const& regions) const {
+		CmdCounter(22);
 		copyImage(source, source_layout, destination, destination_layout, regions.size(),
 		          regions.data());
 	}
@@ -412,6 +544,7 @@ public:
 	void resolveImage(vk::Image source, vk::ImageLayout source_layout, vk::Image destination,
 	                  vk::ImageLayout destination_layout,
 	                  vk::ArrayProxy<const vk::ImageResolve> const& regions) const {
+		CmdCounter(23);
 		resolveImage(source, source_layout, destination, destination_layout, regions.size(),
 		             regions.data());
 	}
@@ -424,6 +557,7 @@ public:
 	void copyImageToBuffer(vk::Image source, vk::ImageLayout source_layout,
 	                       vk::Buffer                                      destination,
 	                       vk::ArrayProxy<const vk::BufferImageCopy> const& regions) const {
+		CmdCounter(24);
 		copyImageToBuffer(source, source_layout, destination, regions.size(), regions.data());
 	}
 	void copyBufferToImage(vk::Buffer source, vk::Image destination,
@@ -432,6 +566,7 @@ public:
 	void copyBufferToImage(vk::Buffer source, vk::Image destination,
 	                       vk::ImageLayout                                  destination_layout,
 	                       vk::ArrayProxy<const vk::BufferImageCopy> const& regions) const {
+		CmdCounter(25);
 		copyBufferToImage(source, destination, destination_layout, regions.size(), regions.data());
 	}
 	template <typename F>
@@ -448,6 +583,7 @@ public:
 	}
 	void fillBuffer(vk::Buffer buffer, vk::DeviceSize offset, vk::DeviceSize size,
 	                uint32_t value) const {
+		CmdCounter(26);
 		if (m_stream == nullptr) {
 			m_direct.fillBuffer(buffer, offset, size, value);
 			return;
@@ -461,11 +597,13 @@ public:
 	                            const vk::ImageSubresourceRange* ranges) const;
 	void clearColorImage(vk::Image image, vk::ImageLayout layout, const vk::ClearColorValue& color,
 	                     const vk::ImageSubresourceRange& range) const {
+		CmdCounter(27);
 		clearColorImage(image, layout, &color, 1, &range);
 	}
 	void clearDepthStencilImage(vk::Image image, vk::ImageLayout layout,
 	                            const vk::ClearDepthStencilValue& value,
 	                            const vk::ImageSubresourceRange& range) const {
+		CmdCounter(28);
 		clearDepthStencilImage(image, layout, &value, 1, &range);
 	}
 
@@ -474,6 +612,7 @@ public:
 	void setViewportWithCount(uint32_t count, const vk::Viewport* viewports) const;
 	void setScissorWithCount(uint32_t count, const vk::Rect2D* scissors) const;
 	void setLineWidth(float width) const {
+		CmdCounter(29);
 		if (m_stream == nullptr) {
 			m_direct.setLineWidth(width);
 			return;
@@ -481,6 +620,7 @@ public:
 		m_stream->Record([=](vk::CommandBuffer c) { c.setLineWidth(width); });
 	}
 	void setBlendConstants(const float constants[4]) const {
+		CmdCounter(30);
 		if (m_stream == nullptr) {
 			m_direct.setBlendConstants(constants);
 			return;
@@ -493,6 +633,7 @@ public:
 		m_stream->Record([=](vk::CommandBuffer c) { c.setBlendConstants(values.v); });
 	}
 	void setDepthTestEnable(vk::Bool32 enable) const {
+		CmdCounter(31);
 		if (m_stream == nullptr) {
 			m_direct.setDepthTestEnable(enable);
 			return;
@@ -500,6 +641,7 @@ public:
 		m_stream->Record([=](vk::CommandBuffer c) { c.setDepthTestEnable(enable); });
 	}
 	void setDepthWriteEnable(vk::Bool32 enable) const {
+		CmdCounter(32);
 		if (m_stream == nullptr) {
 			m_direct.setDepthWriteEnable(enable);
 			return;
@@ -507,6 +649,7 @@ public:
 		m_stream->Record([=](vk::CommandBuffer c) { c.setDepthWriteEnable(enable); });
 	}
 	void setDepthCompareOp(vk::CompareOp op) const {
+		CmdCounter(33);
 		if (m_stream == nullptr) {
 			m_direct.setDepthCompareOp(op);
 			return;
@@ -514,6 +657,7 @@ public:
 		m_stream->Record([=](vk::CommandBuffer c) { c.setDepthCompareOp(op); });
 	}
 	void setDepthBiasEnable(vk::Bool32 enable) const {
+		CmdCounter(34);
 		if (m_stream == nullptr) {
 			m_direct.setDepthBiasEnable(enable);
 			return;
@@ -521,6 +665,7 @@ public:
 		m_stream->Record([=](vk::CommandBuffer c) { c.setDepthBiasEnable(enable); });
 	}
 	void setDepthBias(float constant, float clamp, float slope) const {
+		CmdCounter(35);
 		if (m_stream == nullptr) {
 			m_direct.setDepthBias(constant, clamp, slope);
 			return;
@@ -528,6 +673,7 @@ public:
 		m_stream->Record([=](vk::CommandBuffer c) { c.setDepthBias(constant, clamp, slope); });
 	}
 	void setCullMode(vk::CullModeFlags mode) const {
+		CmdCounter(36);
 		if (m_stream == nullptr) {
 			m_direct.setCullMode(mode);
 			return;
@@ -535,6 +681,7 @@ public:
 		m_stream->Record([=](vk::CommandBuffer c) { c.setCullMode(mode); });
 	}
 	void setFrontFace(vk::FrontFace face) const {
+		CmdCounter(37);
 		if (m_stream == nullptr) {
 			m_direct.setFrontFace(face);
 			return;
@@ -542,6 +689,7 @@ public:
 		m_stream->Record([=](vk::CommandBuffer c) { c.setFrontFace(face); });
 	}
 	void setDepthBoundsTestEnable(vk::Bool32 enable) const {
+		CmdCounter(38);
 		if (m_stream == nullptr) {
 			m_direct.setDepthBoundsTestEnable(enable);
 			return;
@@ -549,6 +697,7 @@ public:
 		m_stream->Record([=](vk::CommandBuffer c) { c.setDepthBoundsTestEnable(enable); });
 	}
 	void setDepthBounds(float min_bounds, float max_bounds) const {
+		CmdCounter(39);
 		if (m_stream == nullptr) {
 			m_direct.setDepthBounds(min_bounds, max_bounds);
 			return;
@@ -556,6 +705,7 @@ public:
 		m_stream->Record([=](vk::CommandBuffer c) { c.setDepthBounds(min_bounds, max_bounds); });
 	}
 	void setStencilTestEnable(vk::Bool32 enable) const {
+		CmdCounter(40);
 		if (m_stream == nullptr) {
 			m_direct.setStencilTestEnable(enable);
 			return;
@@ -564,6 +714,7 @@ public:
 	}
 	void setStencilOp(vk::StencilFaceFlags faces, vk::StencilOp fail, vk::StencilOp pass,
 	                  vk::StencilOp depth_fail, vk::CompareOp compare) const {
+		CmdCounter(41);
 		if (m_stream == nullptr) {
 			m_direct.setStencilOp(faces, fail, pass, depth_fail, compare);
 			return;
@@ -573,6 +724,7 @@ public:
 		});
 	}
 	void setStencilCompareMask(vk::StencilFaceFlags faces, uint32_t mask) const {
+		CmdCounter(42);
 		if (m_stream == nullptr) {
 			m_direct.setStencilCompareMask(faces, mask);
 			return;
@@ -580,6 +732,7 @@ public:
 		m_stream->Record([=](vk::CommandBuffer c) { c.setStencilCompareMask(faces, mask); });
 	}
 	void setStencilWriteMask(vk::StencilFaceFlags faces, uint32_t mask) const {
+		CmdCounter(43);
 		if (m_stream == nullptr) {
 			m_direct.setStencilWriteMask(faces, mask);
 			return;
@@ -587,6 +740,7 @@ public:
 		m_stream->Record([=](vk::CommandBuffer c) { c.setStencilWriteMask(faces, mask); });
 	}
 	void setStencilReference(vk::StencilFaceFlags faces, uint32_t reference) const {
+		CmdCounter(44);
 		if (m_stream == nullptr) {
 			m_direct.setStencilReference(faces, reference);
 			return;
@@ -594,6 +748,7 @@ public:
 		m_stream->Record([=](vk::CommandBuffer c) { c.setStencilReference(faces, reference); });
 	}
 	void setAttachmentFeedbackLoopEnableEXT(vk::ImageAspectFlags aspects) const {
+		CmdCounter(45);
 		if (m_stream == nullptr) {
 			m_direct.setAttachmentFeedbackLoopEnableEXT(aspects);
 			return;

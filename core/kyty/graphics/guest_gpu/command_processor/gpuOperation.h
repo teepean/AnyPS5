@@ -4,6 +4,7 @@
 #include "common/inlineFunction.h"
 #include "graphics/host_gpu/renderer/render.h"
 
+#include <array>
 #include <cstdint>
 
 namespace Libs::Graphics {
@@ -70,6 +71,40 @@ struct GpuGuestWrite {
 
 using GpuCallback = Common::InlineFunction<96>;
 
+// KYTY_LANES: work of other lanes an operation waits for, from the guest's synchronization between its queues (a
+// satisfied WAIT_REG_MEM or memory semaphore whose value another queue wrote): per lane the writer's operation
+// sequence (written but not executed when the wait was decided) or its tick (already executed)
+struct GpuLaneWaits {
+	struct Wait {
+		uint64_t value    = 0;
+		uint8_t  lane     = 0;
+		bool     sequence = false;
+	};
+	std::array<Wait, 3> waits {};
+	uint8_t             count = 0;
+	bool                all   = false;   // more than fit: every other lane's recorded work
+
+	void Add(uint32_t lane, uint64_t value, bool sequence) noexcept {
+		if (value == 0) return;
+		for (uint8_t i = 0; i < count; i++) {
+			if (waits[i].lane == lane && waits[i].sequence == sequence) {
+				if (value > waits[i].value) waits[i].value = value;
+				return;
+			}
+		}
+		if (count == waits.size()) {
+			all = true;
+			return;
+		}
+		waits[count++] = {value, static_cast<uint8_t>(lane), sequence};
+	}
+	void Merge(const GpuLaneWaits& other) noexcept {
+		all = all || other.all;
+		for (uint8_t i = 0; i < other.count; i++) Add(other.waits[i].lane, other.waits[i].value, other.waits[i].sequence);
+	}
+	[[nodiscard]] bool Empty() const noexcept { return count == 0 && !all; }
+};
+
 enum class GpuOperationKind : uint8_t {
 	DrawIndex,
 	DrawAuto,
@@ -88,12 +123,17 @@ struct GpuOperation {
 	GpuNumInstances   num_instances;
 	RenderExecutor::ResolvedDraw* resolved = nullptr;
 	RenderExecutor::AheadNote     ahead_note = RenderExecutor::AheadNote::NotAttempted;
+	uint8_t                       ahead_refusal = 0;
 	bool after_wait = false;
+	GpuLaneWaits lane_waits;
 	bool guest_sync = true;
 	bool clean = false;
 	bool stream_in_place = false;
 	const void*     table_ticket   = nullptr;
 	uint64_t        scout_sequence = 0;
+	// KYTY_DEBUG_MARKERS=1: the game's open debug markers when the operation was parsed, as an interned
+	// "outer/inner" path (never freed), or null.
+	const char*     marker         = nullptr;
 	union {
 		DrawIndexArgs       draw_index;
 		DrawAutoArgs        draw_auto;
@@ -102,6 +142,11 @@ struct GpuOperation {
 	};
 	GpuCallback callback;
 	GpuGuestWrite guest_write;
+	// sr64-9f KYTY_CALLBACK_DRAIN_EXACT: a callback that writes exactly [write_begin, write_begin + write_size) of guest
+	// memory (write_size 0: none) and nothing else; such a callback drains the host copies only if one reads that range
+	uint64_t callback_write_begin = 0;
+	uint64_t callback_write_size  = 0;
+	bool     callback_write_known = false;
 
 	GpuOperation(): draw_index {} {}
 };

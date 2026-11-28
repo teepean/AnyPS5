@@ -69,11 +69,11 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	vk::BufferCreateInfo buffer_info {};
 	buffer_info.size        = size;
 	buffer_info.usage       = flags;
-	const std::array<uint32_t, 2> families {graphics.queue_family, graphics.readback_family};
-	if (graphics.readback_family != static_cast<uint32_t>(-1)) {
+	const auto sharing = graphics.SharingFamilies();
+	if (sharing.count > 1) {
 		buffer_info.sharingMode           = vk::SharingMode::eConcurrent;
-		buffer_info.queueFamilyIndexCount = 2;
-		buffer_info.pQueueFamilyIndices   = families.data();
+		buffer_info.queueFamilyIndexCount = sharing.count;
+		buffer_info.pQueueFamilyIndices   = sharing.families.data();
 	}
 
 	const bool with_bda = bool(flags & vk::BufferUsageFlagBits::eShaderDeviceAddress);

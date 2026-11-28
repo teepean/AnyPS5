@@ -24,6 +24,9 @@
 #include "graphics/shader/recompiler/ir/passes/ShaderInfoCollection.h"
 #include "graphics/shader/recompiler/ir/passes/SsaRewrite.h"
 
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -847,11 +850,27 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 		spirv = Spirv::EmitProgram(ir, wide_input, push_data_start_dword, *options.profile, options.emit_debug_info,
 		                           true, options.ray_stats, &hints);
 		std::string refusal;
+		// KYTY_SHADER_DIAG=<hash,...>: report the wave64 lowering of those shaders even when logging is silent
+		const bool diag = [&] {
+			const char* value = std::getenv("KYTY_SHADER_DIAG");
+			if (value == nullptr) return false;
+			char hash[24];
+			std::snprintf(hash, sizeof(hash), "%016" PRIx64, ir.shader_hash);
+			return std::strstr(value, hash) != nullptr;
+		}();
 		if (!Spirv::SplitWaveAcrossSubgroups(spirv, refusal, &hints)) {
 			LOGF("ShaderRecompiler %s wave64 kept in lane pairs: hash=0x%016" PRIx64 " reason=%s\n", stage,
 			     ir.shader_hash, refusal.c_str());
+			if (diag) {
+				Log::WriteToConsoleAndLog(fmt::sprintf("[kyty-diag] cs 0x%016" PRIx64 " wave64 kept in lane pairs: %s\n",
+				                                       ir.shader_hash, refusal.c_str()));
+			}
 			spirv.clear();
 		} else {
+			if (diag) {
+				Log::WriteToConsoleAndLog(fmt::sprintf("[kyty-diag] cs 0x%016" PRIx64 " wave64 split across subgroups\n",
+				                                       ir.shader_hash));
+			}
 			LOGF("ShaderRecompiler %s wave64 split across subgroups: hash=0x%016" PRIx64 " threads=%u\n", stage,
 			     ir.shader_hash,
 			     std::max(group->threads_num[0], 1u) * std::max(group->threads_num[1], 1u) *
@@ -859,6 +878,22 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 		}
 	}
 	if (spirv.empty()) {
+		if (const char* value = std::getenv("KYTY_SHADER_DIAG"); value != nullptr && options.stage == ShaderType::Compute) {
+			char hash[24];
+			std::snprintf(hash, sizeof(hash), "%016" PRIx64, ir.shader_hash);
+			if (std::strstr(value, hash) != nullptr) {
+				const auto* group = options.input_info.compute;
+				Log::WriteToConsoleAndLog(fmt::sprintf(
+				    "[kyty-diag] cs 0x%016" PRIx64 " lowering: wave%u host subgroup %u lane_pairs_option %d lane_local %d "
+				    "uses_lds %d lds_storage %d lds_dwords %u threads %u\n",
+				    ir.shader_hash, ir.wave_size, group != nullptr ? group->host_subgroup_size : 0u,
+				    options.wave_lane_pairs ? 1 : 0, ir.lane_local ? 1 : 0, ir.info.uses_lds ? 1 : 0,
+				    group != nullptr && group->lds_storage ? 1 : 0, group != nullptr ? group->lds_size_dwords : 0u,
+				    group != nullptr ? std::max(group->threads_num[0], 1u) * std::max(group->threads_num[1], 1u) *
+				                           std::max(group->threads_num[2], 1u)
+				                     : 0u));
+			}
+		}
 		spirv = Spirv::EmitProgram(ir, options.input_info, push_data_start_dword, *options.profile,
 		                           options.emit_debug_info, true, options.ray_stats);
 	}

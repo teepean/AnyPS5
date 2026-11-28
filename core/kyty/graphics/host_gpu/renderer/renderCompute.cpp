@@ -20,8 +20,10 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/rayTracingCheck.h"
 #include "graphics/host_gpu/renderer/waveSplitCheck.h"
+#include "graphics/host_gpu/renderer/translatedShaders.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/translatedBypass.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -421,6 +423,56 @@ WaveSplitCheck& RenderExecutor::SplitCheck() {
 	return *m_split_check;
 }
 
+bool RenderExecutor::TryBypassDispatch(CommandBuffer& buffer, const HW::ComputeShaderInfo& cs, uint32_t x, uint32_t y,
+                                       uint32_t z, uint64_t indirect_args, uint32_t mode, bool async_compute) {
+	const auto* host = GetBypassHost();
+	if (host == nullptr) return false;
+	const auto lane = CommandScheduler::CurrentLane();
+	if (m_bypass_pending && m_bypass_lane != lane) FlushBypass(buffer);
+	const BypassDispatch dispatch {.cs            = &cs,
+	                               .groups        = {x, y, z},
+	                               .indirect_args = indirect_args,
+	                               .mode          = mode,
+	                               .async_compute = async_compute,
+	                               .lane          = lane};
+	if (!host->take(host->userdata, m_context, dispatch)) {
+		FlushBypass(buffer);
+		return false;
+	}
+	m_bypass_pending = true;
+	m_bypass_lane    = lane;
+	m_last_dispatch.flags |= 8u;
+	return true;
+}
+
+void RenderExecutor::FlushBypass(CommandBuffer& buffer) {
+	if (!m_bypass_pending) return;
+	m_bypass_pending = false;
+	const auto* host = GetBypassHost();
+	if (host == nullptr) return;
+	buffer.EndRendering();
+	// the same pair Kyty's own dispatches use: earlier writes of any stage visible to compute shaders, and the
+	// dispatches' shader writes visible to everything after (narrower than ALL_COMMANDS -> ALL_COMMANDS on both sides)
+	vk::MemoryBarrier before {};
+	before.srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+	before.dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite;
+	buffer.Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eComputeShader, {},
+	                                1, &before, 0, nullptr, 0, nullptr);
+	host->flush(host->userdata, m_context, buffer);
+	vk::MemoryBarrier after {};
+	after.srcAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite;
+	after.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+	buffer.Handle().pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eAllCommands, {},
+	                                1, &after, 0, nullptr, 0, nullptr);
+	ResetBindings();
+}
+
+// sr64fa/native-cloth: one per process, never destroyed (no member, so render.h stays as it is)
+static TranslatedShaders& TranslatedFor(RenderContext& context) {
+	static auto* translated = new std::shared_ptr<TranslatedShaders>(std::make_shared<TranslatedShaders>(context));
+	return **translated;
+}
+
 void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group_x,
                                     uint32_t thread_group_y, uint32_t thread_group_z, uint32_t mode,
                                     bool async_compute) {
@@ -439,6 +491,10 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 
 	Common::LockGuard lock(m_context.GetMutex());
+	if (TranslatedShaders::Batching()) {
+		// a batch of another program (or queue) is recorded before anything of this dispatch
+		TranslatedFor(m_context).FlushBatchUnless(sh_ctx.GetCs().cs_regs.data_addr, m_guest_queue);
+	}
 	if (sh_ctx.GetCs().cs_regs.data_addr == 0) {
 		LOGF("GraphicsRenderDispatchDirect: temporary: ignoring dispatch with null CS shader, "
 		     "groups=%ux%ux%u mode=%u\n",
@@ -464,6 +520,16 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 
 	const auto& cs_regs = sh_ctx.GetCs();
+
+	if (TryBypassDispatch(buffer, cs_regs, thread_group_x, thread_group_y, thread_group_z, 0, mode, async_compute)) {
+		return;
+	}
+	// sr64fa/native-cloth: the bypass (KYTY_TRANSLATED_BYPASS) batches a translated program that declares its memory
+	// before any of Kyty's preparation of the dispatch
+	if (TranslatedShaders::Batching() && (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) == 0 &&
+	    TranslatedFor(m_context).TryTake(cs_regs, thread_group_x, thread_group_y, thread_group_z, m_guest_queue)) {
+		return;
+	}
 
 	const auto shader_generation = ShaderMapGeneration();
 	if (m_linear_copy_shader != 0 && cs_regs.cs_regs.data_addr == m_linear_copy_shader &&
@@ -502,6 +568,14 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		compute_module = m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info, true);
 	}
 	if (compute_module == nullptr) return;
+	if (SeqTraceOn() && SeqTraceMarked(compute_module->info.shader_hash)) {
+		std::fprintf(stderr, "[kyty-seqtrace] seq=%llu q%u mark hash=%016llx\n", static_cast<unsigned long long>(s_exec_sequence),
+		             s_exec_queue, static_cast<unsigned long long>(compute_module->info.shader_hash));
+	}
+	m_last_dispatch = {.hash  = compute_module->info.shader_hash,
+	                   .flags = (compute_module->info.info.images.empty() ? 0u : 1u) |
+	                            (compute_module->info.info.uses_image_heap ? 2u : 0u) |
+	                            (compute_module->info.has_address_writes ? 4u : 0u)};
 	const auto thread_dimensions = [&](ShaderComputeInputInfo& info) {
 		if (use_thread_dimensions) {
 			info.dispatch_threads_num[0] = thread_group_x;
@@ -548,7 +622,16 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		const auto& program   = input_info.stage.module->info;
 		const auto& resources = *input_info.stage.resources;
 		buffer.EndRendering();
-		auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
+		auto& kyty_pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
+		// sr64fa/native-cloth: the program translated by SR64's shader-sr (translatedShaders.h), with the layout and
+		// the bindings of Kyty's program: pass 5 of a check, or every dispatch in replace mode
+		PipelineCache::Pipeline* const translated_found =
+		    TranslatedShaders::Enabled() && (rt_pass == 0 || rt_pass == 5 || rt_pass == 7)
+		        ? TranslatedFor(m_context).Find(kyty_pipeline, program.shader_hash, cs_regs, input_info.stage.module)
+		        : nullptr;
+		PipelineCache::Pipeline* const translated =
+		    rt_pass == 5 || rt_pass == 7 || TranslatedShaders::Replace() ? translated_found : nullptr;
+		auto& pipeline = translated != nullptr ? *translated : kyty_pipeline;
 		auto& bindings = m_compute_bindings;
 		PrepareBindings(input_info.stage, bindings);
 		if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
@@ -556,6 +639,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 			          bindings.shader_data.begin() + program.bindings.dispatch_thread_dword);
 		}
 		PreparedBindings* descriptor_stage = &bindings;
+		if (translated != nullptr) {
+			TranslatedFor(m_context).PrepareMemory(input_info, program.shader_hash, cs_regs);
+		}
 		CacheDmaBases(m_context, input_info.stage);
 		FindBuffers(std::span {&descriptor_stage, 1u});
 		const bool indirect_writes = PrepareIndirectWriteTargets(m_context, bindings) |
@@ -577,7 +663,18 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		BindSharedMemory(m_context, input_info, bindings);
 		const uint64_t invocations_x = use_thread_dimensions ? 0u
 		    : uint64_t {input_info.threads_num[0]} * thread_group_x;
+		// yotei/debug-markers KYTY_DISPATCH_STREAM_READS=1: a direct dispatch's small read-only buffer ranges that the CPU
+		// has written since their last upload are copied into the stream buffer, as draws' are (KYTY_DRAW_BUFFERS):
+		// the pages stay CPU-dirty and writable instead of being uploaded, write-protected and faulted on next frame
+		static const bool stream_reads = [] {
+			const char* value = std::getenv("KYTY_DISPATCH_STREAM_READS");
+			return value != nullptr && value[0] == '1';
+		}();
+		if (stream_reads && DrawBuffersEnabled()) {
+			StreamDrawReads(std::span {&descriptor_stage, 1u});
+		}
 		RebindBuffers(bindings, invocations_x);
+		m_draw_stream_read_count = 0;
 		m_context.GetOcclusionQueries().WriteForReaders();
 
 		const auto vk_buffer = buffer.Handle();
@@ -587,16 +684,36 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 			RtCheck().Before(bindings);
 		} else if (rt_pass == 3) {
 			SplitCheck().Before(bindings);
+		} else if (rt_pass == 5) {
+			TranslatedFor(m_context).Before(bindings);
 		}
-		CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
+		CommitBindings(buffer, vk::PipelineBindPoint::eCompute, kyty_pipeline,
 		               std::span {&descriptor_stage, 1u});
+		if (translated != nullptr) {
+			if (rt_pass == 0 && TranslatedShaders::Batching() && TranslatedFor(m_context).Batchable(program.shader_hash)) {
+#if defined(ANYPS5_KYTY)
+				// yotei/debug-markers: batched translated dispatches show in the GPU-stall report too (bit 63 marks them)
+				m_context.GetCommandScheduler().GetMasterSemaphore().NoteWork(
+				    m_context.GetCommandScheduler().CurrentTick(), program.shader_hash | (uint64_t {1} << 63));
+#endif
+				// batch mode: Kyty's preparation of this dispatch is done; the batch records the dispatch
+				TranslatedFor(m_context).Batch(*translated, program.shader_hash, cs_regs, thread_group_x, thread_group_y,
+				                               thread_group_z, m_guest_queue);
+				ResetBindings();
+				return;
+			}
+			TranslatedFor(m_context).Push(buffer, *translated, cs_regs);
+		}
 #if defined(ANYPS5_KYTY)
 		m_context.GetCommandScheduler().GetMasterSemaphore().NoteWork(m_context.GetCommandScheduler().CurrentTick(),
 		                                                              program.shader_hash);
 #endif
 		bool has_storage_writes = HasStorageWrites(input_info, bindings, indirect_writes);
 		const bool chained = std::exchange(m_dispatch_chained, false) && m_deferred_barrier;
+		m_barrier_stats.dispatches++;
+		m_barrier_stats.chained += chained ? 1u : 0u;
 		if (has_storage_writes && !chained) {
+			m_barrier_stats.hazard++;
 			ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 		}
 		if (Config::GraphicsDebugDumpEnabled()) {
@@ -661,6 +778,18 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 			}
 		}
 
+		const bool debug_marker = DebugMarkersEnabled();
+		if (debug_marker) {
+			// "g<groups x>x<y>x<z> l<threads per group x>x<y>x<z> q<guest queue>"
+			std::array<char, 64> detail {};
+			std::snprintf(detail.data(), detail.size(), "g%ux%ux%u l%ux%ux%u q%u w%u lds%u%s", thread_group_x,
+			              thread_group_y, thread_group_z, input_info.threads_num[0],
+			              input_info.threads_num[1], input_info.threads_num[2], m_guest_queue,
+			              static_cast<unsigned>(input_info.wave_size),
+			              static_cast<unsigned>(input_info.lds_size_dwords * 4u / 1024u),
+			              input_info.lds_storage ? "S" : "");
+			vk_buffer.beginDebugLabel("cs", program.shader_hash, detail.data(), m_guest_marker);
+		}
 		vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 		constexpr uint32_t DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE = 1u << 3u;
 		const uint64_t     group_threads = uint64_t {std::max(input_info.threads_num[0], 1u)} *
@@ -668,6 +797,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		                                   std::max(input_info.threads_num[2], 1u);
 		if ((mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
 		    group_threads <= input_info.wave_size && !input_info.lds_storage) {
+			m_barrier_stats.ordered_dispatches++;
+			m_barrier_stats.ordered_groups += uint64_t {thread_group_x} * thread_group_y * thread_group_z;
 			for (uint32_t z = 0; z < thread_group_z; ++z) {
 				for (uint32_t y = 0; y < thread_group_y; ++y) {
 					for (uint32_t x = 0; x < thread_group_x; ++x) {
@@ -680,6 +811,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 			}
 		} else {
 			vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
+		}
+		if (debug_marker) {
+			vk_buffer.endDebugLabel();
 		}
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 		if (rt_pass == 1) {
@@ -729,6 +863,21 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 			}
 			return;
 		}
+	}
+	if (TranslatedShaders::Enabled() && !TranslatedShaders::Replace() &&
+	    TranslatedFor(m_context).Sample(m_context.GetPipelineCache().GetComputePipeline(input_info),
+	                                    compute_module->info.shader_hash, cs_regs, buffer,
+	                                    compute_module)) {
+		auto& translated = TranslatedFor(m_context);
+		record(input_info, 5);
+		translated.AfterTranslated();
+		if (translated.Witness()) {
+			record(input_info, 7);
+			translated.AfterSecond();
+		}
+		record(input_info, 6);
+		translated.AfterOriginal();
+		return;
 	}
 	record(input_info, 0);
 }
@@ -934,8 +1083,17 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	if (has_storage_writes) {
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	}
+	const bool debug_marker = DebugMarkersEnabled();
+	if (debug_marker) {
+		std::array<char, 24> detail {};
+		std::snprintf(detail.data(), detail.size(), "q%u w%u", m_guest_queue, static_cast<unsigned>(input_info.wave_size));
+		vk_buffer.beginDebugLabel("csi", program.shader_hash, detail.data(), m_guest_marker);
+	}
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	vk_buffer.dispatchIndirect(stream.Handle(), scratch_offset);
+	if (debug_marker) {
+		vk_buffer.endDebugLabel();
+	}
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	ResetBindings();
 }
@@ -956,6 +1114,9 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	if (cs_regs.cs_regs.data_addr == 0) {
 		return;
 	}
+	if (TryBypassDispatch(buffer, cs_regs, 0, 0, 0, args_addr, mode, async_compute)) {
+		return;
+	}
 	ShaderComputeInputInfo input_info {};
 	m_context.GetImageHeap().BeginDraw();
 	ShaderComputeInputInfo pristine {};
@@ -972,12 +1133,34 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		compute_module = m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info, true);
 	}
 	if (compute_module == nullptr) return;
+	if (SeqTraceOn() && SeqTraceMarked(compute_module->info.shader_hash)) {
+		std::fprintf(stderr, "[kyty-seqtrace] seq=%llu q%u mark hash=%016llx\n", static_cast<unsigned long long>(s_exec_sequence),
+		             s_exec_queue, static_cast<unsigned long long>(compute_module->info.shader_hash));
+	}
+	m_last_dispatch = {.hash  = compute_module->info.shader_hash,
+	                   .flags = (compute_module->info.info.images.empty() ? 0u : 1u) |
+	                            (compute_module->info.info.uses_image_heap ? 2u : 0u) |
+	                            (compute_module->info.has_address_writes ? 4u : 0u)};
+	if (TranslatedShaders::Enabled()) {
+		TranslatedFor(m_context).DumpProgram(compute_module->info.shader_hash, cs_regs, compute_module);   // sr64fa: dump
+	}
 	const auto record = [&](ShaderComputeInputInfo& input_info, uint32_t rt_pass) {
 		buffer.EndRendering();
-		auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
+		auto& kyty_pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
+		// sr64fa/native-cloth: replace (and batch) mode runs the translated program of an indirect dispatch unbatched,
+		// with the layout and the bindings of Kyty's program (the operation before it flushed any open batch)
+		PipelineCache::Pipeline* const translated =
+		    (rt_pass == 0 && TranslatedShaders::Replace()) || rt_pass == 5
+		        ? TranslatedFor(m_context).Find(kyty_pipeline, input_info.stage.module->info.shader_hash, cs_regs,
+		                                        input_info.stage.module)
+		        : nullptr;
+		auto& pipeline = translated != nullptr ? *translated : kyty_pipeline;
 		auto& bindings = m_compute_bindings;
 		PrepareBindings(input_info.stage, bindings);
 		PreparedBindings* descriptor_stage = &bindings;
+		if (translated != nullptr) {
+			TranslatedFor(m_context).PrepareMemory(input_info, input_info.stage.module->info.shader_hash, cs_regs);
+		}
 		CacheDmaBases(m_context, input_info.stage);
 		FindBuffers(std::span {&descriptor_stage, 1u});
 		const auto& program = input_info.stage.module->info;
@@ -1007,17 +1190,26 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		                                             rt_pass != 2 && !fell_back);
 		if (rt_pass == 1) {
 			RtCheck().Before(bindings);
+		} else if (rt_pass == 5) {
+			TranslatedFor(m_context).Before(bindings);
 		}
-		CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
+		CommitBindings(buffer, vk::PipelineBindPoint::eCompute, kyty_pipeline,
 		               std::span {&descriptor_stage, 1u});
+		if (translated != nullptr) {
+			TranslatedFor(m_context).Push(buffer, *translated, cs_regs);
+		}
 #if defined(ANYPS5_KYTY)
 		m_context.GetCommandScheduler().GetMasterSemaphore().NoteWork(m_context.GetCommandScheduler().CurrentTick(),
 		                                                              program.shader_hash);
 #endif
 		const auto vk_buffer = buffer.Handle();
 		const bool chained = std::exchange(m_dispatch_chained, false) && m_deferred_barrier;
+		m_barrier_stats.dispatches++;
+		m_barrier_stats.chained += chained ? 1u : 0u;
 		if (!chained) {
+			m_barrier_stats.indirect_barriers++;
 			if (HasStorageWrites(input_info, bindings, indirect_writes)) {
+				m_barrier_stats.hazard++;
 				ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 			}
 			vk::MemoryBarrier barrier {};
@@ -1029,8 +1221,17 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 			                          vk::PipelineStageFlagBits::eDrawIndirect, {},
 			                          1, &barrier, 0, nullptr, 0, nullptr);
 		}
+		const bool debug_marker = DebugMarkersEnabled();
+		if (debug_marker) {
+			std::array<char, 24> detail {};
+			std::snprintf(detail.data(), detail.size(), "q%u w%u", m_guest_queue, static_cast<unsigned>(input_info.wave_size));
+			vk_buffer.beginDebugLabel("csi", program.shader_hash, detail.data(), m_guest_marker);
+		}
 		vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 		vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
+		if (debug_marker) {
+			vk_buffer.endDebugLabel();
+		}
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 		if (rt_pass == 1) {
 			RtCheck().AfterOracle(bindings, counted);
@@ -1055,6 +1256,18 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 			}
 			return;
 		}
+	}
+	// sr64fa/native-cloth: check mode for indirect dispatches (translated first, inputs restored, Kyty's program last)
+	if (TranslatedShaders::Enabled() && !TranslatedShaders::Replace() &&
+	    TranslatedFor(m_context).Sample(m_context.GetPipelineCache().GetComputePipeline(input_info),
+	                                    compute_module->info.shader_hash, cs_regs, buffer,
+	                                    compute_module)) {
+		auto& translated = TranslatedFor(m_context);
+		record(input_info, 5);
+		translated.AfterTranslated();
+		record(input_info, 6);
+		translated.AfterOriginal();
+		return;
 	}
 	record(input_info, 0);
 }

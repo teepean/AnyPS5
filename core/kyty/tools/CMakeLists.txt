@@ -55,6 +55,7 @@ function(add_kyty_store_tool target source)
 endfunction()
 
 add_kyty_store_tool(kyty_spirv_match SpirvMatch.cpp)
+add_kyty_store_tool(kyty_spirv_extract SpirvExtract.cpp)
 if(MINGW)
     target_link_options(kyty_spirv_match PRIVATE -municode)
 endif()

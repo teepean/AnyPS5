@@ -3,6 +3,7 @@
 
 #include "common/assert.h"
 #include "common/emulatorConfig.h"
+#include "graphics/host_gpu/renderer/laneRouting.h"
 #include "graphics/guest_gpu/command_processor/drawStateObserver.h"
 #include "graphics/guest_gpu/command_processor/gpuOperation.h"
 #include "graphics/guest_gpu/hardwareContext.h"
@@ -63,7 +64,11 @@ public:
 class CommandProcessor {
 public:
 	CommandProcessor(RenderContext& renderer, int interrupt_event_id)
-	    : m_renderer(renderer), m_interrupt_event_id(interrupt_event_id) {}
+	    : m_renderer(renderer), m_interrupt_event_id(interrupt_event_id),
+	      m_lane(interrupt_event_id >= 0x20 ? LaneRouting::LaneOfQueue(static_cast<uint32_t>(interrupt_event_id)) : 0u) {}
+	// KYTY_LANES: the scheduler lane this guest queue records into (0 = the graphics queue)
+	[[nodiscard]] uint32_t Lane() const noexcept { return m_lane; }
+	[[nodiscard]] int      InterruptEventId() const noexcept { return m_interrupt_event_id; }
 	~CommandProcessor() = default;
 
 	KYTY_CLASS_NO_COPY(CommandProcessor);
@@ -135,6 +140,7 @@ public:
 	void EmitPsrBlasBuilt();
 	Psr::Shader ComputePsrShader(uint64_t data_addr);
 	void ReadDecisionMemory(const volatile void* address, void* value, size_t size);
+	[[nodiscard]] bool DecisionReady(const volatile void* address, size_t size);
 	template <typename T>
 	[[nodiscard]] T ReadDecisionValue(const volatile void* address) {
 		T value {};
@@ -142,6 +148,9 @@ public:
 		return value;
 	}
 
+	void EnterLane();
+	void BufferFlushAllLanes();
+	void ApplyLaneWaits(const GpuLaneWaits& waits);
 	void Execute(GpuOperation& operation);
 
 #if defined(ANYPS5_KYTY)
@@ -170,7 +179,34 @@ public:
 
 	[[nodiscard]] bool IsAsyncComputeQueue() const { return m_interrupt_event_id >= 0x20; }
 
+	// KYTY_DEBUG_MARKERS=1: the game's own debug markers (AGC push/pop marker packets) are kept as a
+	// path per command processor and attached to each operation, for the per-operation debug labels.
+	[[nodiscard]] static bool GuestMarkersEnabled();
+	void                      PushGuestMarker(const char* text, size_t max_bytes);
+	void                      PopGuestMarker();
+	// KYTY_SKIP_MARKERS="<name>;<name>;...": draws and dispatches inside the game's marker spans with these
+	// names are dropped (sync and state packets still run), to measure what a pass costs end-to-end.
+	[[nodiscard]] bool SkipInMarkerSpan(int kind);
+	// "#native:<id>:<payload>" markers (SR64 build): a native pass in operation order (native/nativeCall.h).
+	bool NativeCallMarker(const char* text, size_t max_bytes);
+
 private:
+	std::vector<const char*> m_guest_markers;
+	std::vector<uint8_t>     m_guest_skip;
+	std::vector<int>         m_guest_native;   // native pass id per open marker (-1: none)
+	// KYTY_NATIVE_PARTICLES=1 (yotei/debug-markers): Ghost of Yotei's per-emitter particle binning dispatches are
+	// collected while parsing and replaced by one native dispatch per consecutive run (native/nativeParticles.cpp).
+	struct NativeParticleItem {
+		uint64_t table  = 0;   // the dispatch's user-data table (user SGPRs 0-1)
+		uint32_t groups = 0;   // its thread groups (x)
+	};
+	std::vector<NativeParticleItem> m_particle_batch;
+	int                             m_particle_kind     = -1;
+	bool                            m_particle_flushing = false;
+	uint64_t                        m_particle_cs_addr  = 0;
+	int                             m_particle_cs_kind  = -1;
+	bool TryBatchParticleDispatch(uint32_t thread_group_x, uint32_t thread_group_y, uint32_t thread_group_z);
+	void FlushParticleBatch();
 	void ProcessPm4(Pm4Execution& execution);
 	void SuspendPm4();
 	const void*         IndexAddress(uint32_t first_index) const;
@@ -180,8 +216,15 @@ private:
 
 	[[nodiscard]] GpuOperation MakeOperation(GpuOperationKind kind);
 	[[nodiscard]] GpuRegisterState SnapshotState(uint64_t sequence);
+	// KYTY_PARSE_RING_YIELD: the next operation would wait for a register-state snapshot slot (execute is behind)
+	[[nodiscard]] bool SnapshotWouldBlock() const;
+	// sr64-9f KYTY_PARSE_BOUNDARY_WAITS: the packet at the cursor would wait for execution (a snapshot slot, or the
+	// fetch sync of PFP_SYNC_ME before an indirect buffer)
+	[[nodiscard]] bool PacketWouldWait(uint32_t opcode) const;
 	uint64_t                   Emit(GpuOperation&& operation);
 	uint64_t                   EmitCallback(GpuCallback&& callback, const GpuGuestWrite& write = {});
+	uint64_t                   EmitCallbackWriting(GpuCallback&& callback, uint64_t address, uint64_t size,
+	                                               const GpuGuestWrite& write = {});
 	void NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size,
 	                    const void* value = nullptr);
 
@@ -206,16 +249,20 @@ private:
 
 	template <typename T>
 	struct SnapshotRing {
-		static constexpr size_t Size = 512;
+		// KYTY_SNAPSHOT_RING=<slots> (yotei/debug-markers, default 512): register-state snapshots the parse thread
+		// may keep ahead of execute; when the next slot is still in use by an operation not yet executed, parse waits
+		static constexpr size_t NoCurrent = SIZE_MAX;
 		struct alignas(64) Slot {
 			T        value;
 			uint64_t id = 0;
 		};
 		std::unique_ptr<Slot[]>     slots;
 		std::unique_ptr<uint64_t[]> last_use;
-		size_t                      current = Size;
+		size_t                      size    = 0;
+		size_t                      current = NoCurrent;
 		size_t                      next    = 0;
 	};
+	static size_t SnapshotRingSize();
 	static inline std::atomic_uint64_t s_snapshot_ids {0};
 	template <typename T>
 	const T* Snapshot(SnapshotRing<T>& ring, const T& live, bool& dirty, uint64_t sequence,
@@ -224,6 +271,8 @@ private:
 	RenderContext& m_renderer;
 	GuestGpu*      m_pipeline = nullptr;
 	const int      m_interrupt_event_id;
+	const uint32_t m_lane;
+	GpuLaneWaits   m_lane_waits;   // KYTY_LANES: other lanes' work the next operation waits for
 
 	alignas(64) HW::Context m_ctx;
 	std::optional<HW::Context> m_saved_ctx;
@@ -260,6 +309,8 @@ private:
 	const bool                          m_labels_around_gpu_writes = LabelsAroundGpuWrites();
 #endif
 	bool m_wait_since_operation = false;
+	int64_t  m_wait_blocked_since = 0;   // yotei/debug-markers KYTY_WAIT_STATS
+	uint64_t m_wait_blocked_addr  = 0;
 	bool m_acquire_since_operation = true;
 
 public:
@@ -313,6 +364,7 @@ private:
 	bool     m_has_indirect_instances      = false;
 	std::unique_ptr<HW::Shader> m_indirect_shaders;
 	DrawIndirectArgs m_gpu_indirect_instances {};
+	[[nodiscard]] uint64_t GpuInstanceAddress(const GpuOperation& operation);
 	alignas(64) uint8_t m_end_padding = 0;
 };
 

@@ -59,6 +59,10 @@ struct ResourceSnapshot {
 	std::vector<std::pair<uint64_t, uint64_t>> specialization_reads;
 	UniformFill                 uniform_fill;
 	mutable std::vector<GpuFlatLoad> gpu_flat_loads;
+	// yotei/debug-markers (libprosperopkg-80): per image resource, the guest table base of an image-heap table whose
+	// slots a heap image indexes with (T# address - base) >> 2 (ImageHeap::Acquire); 0 = not such a heap image.
+	// Read by translated programs (graphicsTranslated.h), not by Kyty's own shaders
+	std::vector<uint64_t>            heap_bases;
 };
 
 }

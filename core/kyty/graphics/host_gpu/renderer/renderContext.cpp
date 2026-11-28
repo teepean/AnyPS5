@@ -1,3 +1,6 @@
+#include <string>
+#include <vector>
+#include <unordered_map>
 #include "graphics/host_gpu/renderer/renderContext.h"
 
 #include "common/assert.h"
@@ -15,6 +18,10 @@
 #include "loader/demonsSoulsPageFree.h"
 
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <unistd.h>
 #include <span>
 #include <bit>
 #include <algorithm>
@@ -44,10 +51,26 @@ RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::pa
       m_texture_cache(graphics, m_command_scheduler, m_page_manager, m_buffer_cache),
       m_image_heap(*this, m_page_manager), m_pipeline_cache(graphics, &m_image_heap, shader_store) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
+	// KYTY_LANES: routed guest queues record into lanes on compute queues (device creation made the queues)
+	if (graphics.compute_queue_count != 0) {
+		const auto lanes = graphics.compute_queue_count + 1;
+		m_command_scheduler.SetLaneCount(lanes);
+		for (uint32_t lane = 1; lane < lanes; lane++) {
+			m_lane_descriptor_heaps[lane] =
+			    std::make_unique<DescriptorHeap>(graphics, m_command_scheduler.GetMasterSemaphore());
+		}
+	}
 	m_ray_tracing = std::make_unique<RayTracing>(*this);
 #if defined(ANYPS5_KYTY)
 	m_pipeline_cache.SetRenderContext(this);
 #endif
+	// translatedBypass.h: dispatches the bypass host took are recorded before their command buffer is submitted
+	m_command_scheduler.SetPreSubmitHook(
+	    [](void* self, CommandBuffer& command) {
+		    auto& executor = static_cast<RenderContext*>(self)->m_render_executor;
+		    if (executor.BypassPending()) executor.FlushBypass(command);
+	    },
+	    this);
 }
 
 RenderContext::~RenderContext() {
@@ -85,8 +108,84 @@ VideoOut::VideoOutDriver& RenderContext::GetVideoOut() const {
 	return *m_video_out;
 }
 
+// KYTY_FAULT_LOG=<frame> (yotei/debug-markers): every guest page fault a game thread takes during that frame and the
+// next one (RenderContext::FrameNumber, as KYTY_TRANSLATED_MARK_LOG), with the write fault's owner class and the time
+// spent in the handler, for a join with the bypass's GPU-written marks
+static uint64_t FaultLogFrom() {
+	static const uint64_t from = [] {
+		const char* value = std::getenv("KYTY_FAULT_LOG");
+		return value != nullptr ? static_cast<uint64_t>(std::strtoull(value, nullptr, 10)) : uint64_t {0};
+	}();
+	return from;
+}
+
+static long long FaultLogNowNs() {
+	timespec now {};
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return static_cast<long long>(now.tv_sec) * 1000000000ll + now.tv_nsec;
+}
+
+uint64_t RenderContext::LogWindowFrom() noexcept {
+	static const double seconds = [] {
+		const char* value = std::getenv("KYTY_LOG_WINDOW_SECONDS");
+		return value != nullptr ? std::strtod(value, nullptr) : 0.0;
+	}();
+	static const auto            start = std::chrono::steady_clock::now();
+	static std::atomic<uint64_t> from {0};
+	if (seconds <= 0.0) {
+		return 0;
+	}
+	if (const auto latched = from.load(std::memory_order_relaxed); latched != 0) {
+		return latched;
+	}
+	if (std::chrono::steady_clock::now() - start >= std::chrono::duration<double>(seconds)) {
+		uint64_t expected = 0;
+		from.compare_exchange_strong(expected, m_frame_number + 1);
+		return from.load(std::memory_order_relaxed);
+	}
+	return 0;
+}
+
+namespace {
+bool ExecFaultStateOn() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_EXEC_FAULT_STATE");
+		return value != nullptr && value[0] == '1';
+	}();
+	return on;
+}
+std::array<uint64_t, 8> g_exec_fault_n {}, g_exec_fault_buffer_ns {}, g_exec_fault_texture_ns {};
+long long               g_exec_fault_last = 0;
+void NoteExecFault(int state, uint64_t buffer_ns, uint64_t texture_ns) {
+	g_exec_fault_n[state & 7]++;
+	g_exec_fault_buffer_ns[state & 7] += buffer_ns;
+	g_exec_fault_texture_ns[state & 7] += texture_ns;
+	const auto now = FaultLogNowNs();
+	if (g_exec_fault_last == 0) g_exec_fault_last = now;
+	if (now - g_exec_fault_last < 10'000'000'000ll) return;
+	g_exec_fault_last = now;
+	std::string text = "[kyty-exec-faults] last 10 s, execute read faults by page state (b = buffer may-be GPU-modified, B = buffer "
+	                   "GPU-modified, T = texture GPU-modified): count, buffer readback ms, texture lazy readback ms:";
+	for (int i = 0; i < 8; i++) {
+		if (g_exec_fault_n[i] == 0) continue;
+		text += fmt::format(" {}{}{} {} {:.1f} {:.1f};", (i & 1) ? "b" : "-", (i & 2) ? "B" : "-", (i & 4) ? "T" : "-",
+		                    g_exec_fault_n[i], static_cast<double>(g_exec_fault_buffer_ns[i]) / 1e6,
+		                    static_cast<double>(g_exec_fault_texture_ns[i]) / 1e6);
+	}
+	g_exec_fault_n = {};
+	g_exec_fault_buffer_ns = {};
+	g_exec_fault_texture_ns = {};
+	std::fprintf(stderr, "%s\n", text.c_str());
+}
+}
+
 bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept {
 	constexpr uint64_t fault_size = 1;
+	const uint64_t log_from = FaultLogFrom() != 0 ? FaultLogFrom() : LogWindowFrom();
+	const bool     log      = log_from != 0 && m_frame_number >= log_from && m_frame_number < log_from + 2 &&
+	                 access != PageFaultAccess::Execute && !GuestGpu::IsGpuThread() &&
+	                 !GuestGpu::IsCommandProcessorThread();
+	const long long log_begin = log ? FaultLogNowNs() : 0;
 	if (access == PageFaultAccess::Execute && LibKernel::Memory::IsGuestExecutable(fault_vaddr) &&
 	    m_page_manager.AllowExecute(fault_vaddr)) {
 		return true;
@@ -99,6 +198,18 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 	if (WaitWriteBacks(fault_vaddr, fault_size)) {
 		return true;
 	}
+	// sr64-9f KYTY_RELAX_DEFERRAL=1: a relaxed protection whose application another thread still holds (a released
+	// readback's reader) leaves the page more protected than its watchers say; such a fault only applies the current
+	// protection and retries
+	static const bool relax_deferral = [] {
+		const char* value = std::getenv("KYTY_RELAX_DEFERRAL");
+		return value != nullptr && value[0] == '1';
+	}();
+	if (relax_deferral && access != PageFaultAccess::Execute && PageManager::RelaxPending() &&
+	    m_page_manager.AccessAllowed(fault_vaddr, access)) {
+		m_page_manager.ApplyCurrentProtection(fault_vaddr & ~uint64_t {0xfff}, 0x1000);
+		return true;
+	}
 	if (access == PageFaultAccess::Write && GuestGpu::IsGpuThread()) {
 		m_bda_generation++;
 	}
@@ -108,12 +219,54 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 		const bool heap    = m_image_heap.InvalidateMemory(fault_vaddr, fault_size);
 		m_strict_watch.InvalidateMemory(fault_vaddr, fault_size);
 		if (!GuestGpu::IsGpuThread() && !GuestGpu::IsCommandProcessorThread()) {
-			m_page_manager.NoteWriteFault(fault_vaddr);
+			// sr64-9f KYTY_HOT_COMMANDS_ONLY=1 (with KYTY_HOT_PAGE_WRITE_WATCH=1): only command-buffer pages the CP read
+			// become hot pages, on their first write fault (the ring's first touches move to uffd async write-protect)
+			// KYTY_HOT_COMMANDS_ONLY=2: also every other fault on a page no image, texture or image heap watches (those
+			// promote after two faults in a second, as upstream); image-watched pages stay on mprotect faults
+			static const int hot_commands = [] {
+				const char* value = std::getenv("KYTY_HOT_COMMANDS_ONLY");
+				return value != nullptr && (value[0] == '1' || value[0] == '2') ? value[0] - '0' : 0;
+			}();
+			const bool command = owner == BufferCache::WriteFaultOwner::CommandBuffer;
+			if (hot_commands == 0) {
+				m_page_manager.NoteWriteFault(fault_vaddr);
+			} else if (command) {
+				m_page_manager.NoteWriteFault(fault_vaddr, true);
+			} else {
+				m_page_manager.NoteWriteFault(hot_commands == 2 && !texture && !heap ? fault_vaddr : 0);
+			}
 			BufferCache::CountWriteFault(owner, texture || heap);
 		}
+		if (log) {
+			static constexpr const char* OwnerNames[] = {"command", "segment", "gpu-neighbor", "buffer", "other"};
+			const auto end = FaultLogNowNs();
+			std::fprintf(stderr, "[kyty-faultlog] frame %llu t=%lld tid=%ld write page=0x%llx owner=%s image=%d us=%.1f\n",
+			             static_cast<unsigned long long>(m_frame_number), log_begin, static_cast<long>(gettid()),
+			             static_cast<unsigned long long>(fault_vaddr & ~uint64_t {0xfff}),
+			             OwnerNames[static_cast<size_t>(owner) < 5 ? static_cast<size_t>(owner) : 4], (texture || heap) ? 1 : 0,
+			             static_cast<double>(end - log_begin) / 1e3);
+		}
 	} else {
+		// sr64-9f KYTY_EXEC_FAULT_STATE=1: the execution thread's read faults, by what the page was at the fault (buffer
+		// cache GPU-modified: the coarse and the exact check; texture cache GPU-modified) and where the time went
+		// (buffer readback / texture lazy readback), every 10 s as [kyty-exec-faults]
+		const bool exec_state = ExecFaultStateOn() && GuestGpu::IsGpuThread();
+		const auto page_addr  = fault_vaddr & ~uint64_t {0xfff};
+		const int  state      = exec_state ? (m_buffer_cache.MayBeGpuModified(page_addr, 4096) ? 1 : 0) |
+		                                         (m_buffer_cache.IsRegionGpuModified(page_addr, 4096) ? 2 : 0) |
+		                                         (m_texture_cache.IsRegionGpuModified(page_addr, 4096) ? 4 : 0)
+		                                   : 0;
+		const auto t0 = exec_state ? FaultLogNowNs() : 0;
 		m_buffer_cache.ReadMemory(fault_vaddr, fault_size, false, true);
+		const auto t1 = exec_state ? FaultLogNowNs() : 0;
 		m_texture_cache.FlushLazyReadback(fault_vaddr, fault_size);
+		if (exec_state) NoteExecFault(state, static_cast<uint64_t>(t1 - t0), static_cast<uint64_t>(FaultLogNowNs() - t1));
+		if (log) {
+			const auto end = FaultLogNowNs();
+			std::fprintf(stderr, "[kyty-faultlog] frame %llu t=%lld tid=%ld read page=0x%llx us=%.1f\n",
+			             static_cast<unsigned long long>(m_frame_number), log_begin, static_cast<long>(gettid()),
+			             static_cast<unsigned long long>(fault_vaddr & ~uint64_t {0xfff}), static_cast<double>(end - log_begin) / 1e3);
+		}
 	}
 	return true;
 }
@@ -122,6 +275,20 @@ void RenderContext::CollectHotPageWrites(uint64_t vaddr, uint64_t size) {
 	m_page_manager.CollectHotPageWrites(
 	    [](void* context, uint64_t begin, uint64_t end) {
 		    auto& self = *static_cast<RenderContext*>(context);
+		    // yotei/debug-markers (KYTY_HOT_REFUSE_GPU=1): a hot page the GPU also wrote makes every collection read the
+		    // GPU's bytes back first (InvalidateMemory -> ReadMemory, a synchronous readback on the collecting thread);
+		    // such pages go back to mprotect faults for good, where the game thread's fault does that readback once
+		    static const bool refuse_gpu = [] {
+			    const char* value = std::getenv("KYTY_HOT_REFUSE_GPU");
+			    return value != nullptr && value[0] == '1';
+		    }();
+		    if (refuse_gpu) {
+			    for (auto page = begin; page < end; page += TRACKER_PAGE_SIZE) {
+				    if (self.m_buffer_cache.IsRegionGpuModified(page, TRACKER_PAGE_SIZE)) {
+					    self.m_page_manager.ForgetHotPages(page, TRACKER_PAGE_SIZE, true);
+				    }
+			    }
+		    }
 		    self.m_buffer_cache.InvalidateMemory(begin, end - begin, true);
 		    self.m_texture_cache.InvalidateMemory(begin, end - begin);
 		    self.m_image_heap.InvalidateMemory(begin, end - begin);
@@ -139,28 +306,33 @@ static bool UrgentWriteBackWait() {
 }
 
 bool RenderContext::WaitWriteBacks(uint64_t vaddr, uint64_t size) {
-	const auto tick = m_texture_cache.WriteBackTick(vaddr, size);
-	if (tick == 0) {
-		return false;
-	}
-	if (GuestGpu::IsGpuThread()) {
-		m_command_scheduler.Wait(tick);
-	} else if (tick == m_command_scheduler.CurrentTick()) {
-		if (UrgentWriteBackWait() && !GuestGpu::IsCommandProcessorThread()) {
-			GetGpu().SendUrgentCommandSync(
-			    [this, tick] {
-				    if (tick == m_command_scheduler.CurrentTick()) {
-					    m_command_scheduler.Flush();
-				    }
-			    },
-			    false);
-			m_command_scheduler.GetMasterSemaphore().Wait(tick);
-		} else {
-			GetGpu().SendCommandSync([this, tick] { m_command_scheduler.Wait(tick); });
+	// KYTY_LANES: write-backs may be pending on several lanes
+	const auto ticks = m_texture_cache.WriteBackTicks(vaddr, size);
+	bool       any   = false;
+	for (const auto tick: ticks.ticks) {
+		if (tick == 0) {
+			continue;
 		}
+		any = true;
+		if (GuestGpu::IsGpuThread()) {
+			m_command_scheduler.Wait(tick);
+		} else if (m_command_scheduler.IsOpen(tick)) {
+			if (UrgentWriteBackWait() && !GuestGpu::IsCommandProcessorThread()) {
+				GetGpu().SendUrgentCommandSync(
+				    [this, tick] {
+					    if (m_command_scheduler.IsOpen(tick)) {
+						    m_command_scheduler.FlushLane(TickLane(tick));
+					    }
+				    },
+				    false);
+				m_command_scheduler.GetMasterSemaphore().Wait(tick);
+			} else {
+				GetGpu().SendCommandSync([this, tick] { m_command_scheduler.Wait(tick); });
+			}
+		}
+		m_command_scheduler.WaitPriorityOperations(tick);
 	}
-	m_command_scheduler.WaitPriorityOperations(tick);
-	return true;
+	return any;
 }
 
 void RenderContext::WriteFromCompletion(void* destination, const void* data,
@@ -371,9 +543,9 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 		                    m_texture_cache.HasGpuWrittenImages(vaddr, size) ||
 		                    m_command_scheduler.HasPendingGuestOperations(vaddr, size));
 		if (drain) {
-			const auto tick = m_command_scheduler.CurrentTick();
+			const auto ticks = m_command_scheduler.RecordedTicks();
 			m_command_scheduler.Finish();
-			m_command_scheduler.WaitPriorityOperations(tick);
+			m_command_scheduler.WaitPriorityOperations(ticks);
 		}
 		const bool registered = size != 0 && m_buffer_cache.IsRegionRegistered(vaddr, size);
 		m_buffer_cache.ForgetCommandBuffers(vaddr, size);
@@ -528,6 +700,48 @@ void RenderContext::CacheTlasMemory(const ShaderStageRuntime& runtime) {
 	}
 }
 
+// yotei/debug-markers KYTY_BDA_STATS=1: why device-address (BDA) shaders fall back to the full sync of all mapped memory
+// (reason 1: the reach failed often recently, 2: the reach could not be bounded now), by shader, and how many full syncs
+// ran; every 10 s as [kyty-bda]
+namespace {
+bool BdaStatsOn() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_BDA_STATS");
+		return value != nullptr && value[0] == '1';
+	}();
+	return on;
+}
+std::unordered_map<uint64_t, std::array<uint64_t, 3>> g_bda_fallbacks;
+uint64_t                                             g_bda_full_syncs = 0, g_bda_prepares = 0;
+int                                                  g_bda_fail_line  = 0;
+std::unordered_map<int, uint64_t>                    g_bda_fail_lines;
+int64_t                                              g_bda_last       = 0;
+void NoteBdaFallback(uint64_t hash, int reason) {
+	if (!BdaStatsOn()) return;
+	g_bda_fallbacks[hash][reason]++;
+	if (reason == 2) g_bda_fail_lines[g_bda_fail_line]++;
+}
+void LogBda() {
+	const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+	if (g_bda_last == 0) g_bda_last = now;
+	if (now - g_bda_last < 10'000'000'000) return;
+	g_bda_last = now;
+	std::vector<std::pair<uint64_t, std::array<uint64_t, 3>>> rows(g_bda_fallbacks.begin(), g_bda_fallbacks.end());
+	std::ranges::sort(rows, [](const auto& a, const auto& b) { return a.second[1] + a.second[2] > b.second[1] + b.second[2]; });
+	std::string text = fmt::format("[kyty-bda] last 10 s: {} BDA prepares, {} full syncs of all mapped memory; fallbacks by shader "
+	                               "(recently unbounded / unbounded now):", g_bda_prepares, g_bda_full_syncs);
+	for (size_t i = 0; i < std::min<size_t>(rows.size(), 12); i++) {
+		text += fmt::format(" {:016x} {}/{};", rows[i].first, rows[i].second[1], rows[i].second[2]);
+	}
+	text += " unbounded at renderContext.cpp line:";
+	for (const auto& [line, count]: g_bda_fail_lines) text += fmt::format(" {}x{}", line, count);
+	Log::WriteToConsoleAndLog(text + "\n");
+	g_bda_fail_lines.clear();
+	g_bda_fallbacks.clear();
+	g_bda_full_syncs = g_bda_prepares = 0;
+}
+}
+
 bool RenderContext::SynchronizeDmaFootprint(std::span<const ShaderStageRuntime* const> stages) {
 	constexpr int JoinedRuns = 6;
 	for (const auto* stage: stages) {
@@ -540,11 +754,15 @@ bool RenderContext::SynchronizeDmaFootprint(std::span<const ShaderStageRuntime* 
 		                                     (traced.unbounded_ops != m_bda_unbounded_ops ? 1u : 0u));
 		traced.unbounded_ops = m_bda_unbounded_ops;
 		if (std::popcount(traced.recent) >= JoinedRuns) {
+			NoteBdaFallback(program.shader_hash, 1);
 			return false;
 		}
 	}
 	if (!SynchronizeDmaReach(stages)) {
 		m_bda_unbounded_ops++;
+		for (const auto* stage: stages) {
+			if (stage->module->info.info.uses_dma) NoteBdaFallback(stage->module->info.shader_hash, 2);
+		}
 		return false;
 	}
 	return true;
@@ -555,6 +773,7 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 	constexpr uint64_t WaveRecords = 64;
 	m_dma_spans.clear();
 	m_dma_sets.clear();
+	g_bda_fail_line = 0;
 	std::shared_lock lock(m_mapped_ranges_mutex);
 	const auto add = [&](uint64_t address, uint64_t size) {
 		if (size != 0 && address <= UINT64_MAX - size) {
@@ -570,20 +789,20 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 		}
 		if (!program.info.dma_bounded && program.info.ray_query_reach.empty()) {
 			if (!AddRecordReach(*stage)) {
-				return false;
+				return (g_bda_fail_line = g_bda_fail_line != 0 ? g_bda_fail_line : __LINE__, false);
 			}
 			continue;
 		}
 		if (!program.info.dma_bounded) {
 			if (!AddRayTracingReach(*stage)) {
-				return false;
+				return (g_bda_fail_line = g_bda_fail_line != 0 ? g_bda_fail_line : __LINE__, false);
 			}
 		}
 		const auto& user_data = stage->resources->user_data;
 		const auto  base_of   = [&](uint32_t reg, uint64_t& base) {
 			const auto index = static_cast<uint64_t>(reg) - program.user_data_base;
 			if (reg < program.user_data_base || index + 1u >= user_data.size()) {
-				return false;
+				return (g_bda_fail_line = __LINE__, false);
 			}
 			base = user_data[index] | (static_cast<uint64_t>(user_data[index + 1u]) << 32u);
 			return true;
@@ -591,7 +810,7 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 		for (const auto& window: program.info.dma_windows) {
 			uint64_t base = 0;
 			if (!base_of(window.base_register, base)) {
-				return false;
+				return (g_bda_fail_line = __LINE__, false);
 			}
 			const auto before = static_cast<uint64_t>(-window.first) + 4u;
 			const auto start  = base > before ? base - before : 0;
@@ -600,7 +819,7 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 		for (const auto& table: program.info.dma_tables) {
 			uint64_t base = 0;
 			if (!base_of(table.base_register, base)) {
-				return false;
+				return (g_bda_fail_line = __LINE__, false);
 			}
 			const auto entries = (base & ~uint64_t {3}) + static_cast<uint64_t>(table.immediate);
 			Common::HackNotice::Report("DMA upload assumes V# indices stay within 64 records",
@@ -610,7 +829,7 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 				const auto address = entries + offset;
 				if (!m_mapped_ranges.Contains(address, 12) ||
 				    m_buffer_cache.IsRegionGpuModified(address, 12)) {
-					return false;
+					return (g_bda_fail_line = __LINE__, false);
 				}
 				ShaderBufferResource descriptor;
 				std::memcpy(descriptor.fields, reinterpret_cast<const void*>(address), 12);
@@ -634,7 +853,7 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 			uint64_t low  = 0;
 			uint64_t high = 0;
 			if (!base_of(buffer.base_low_register, low) || !base_of(buffer.base_high_register, high)) {
-				return false;
+				return (g_bda_fail_line = __LINE__, false);
 			}
 			const auto base = (low & 0xffffffffu) | ((high & 0xffffu) << 32u);
 			if (base == 0) {
@@ -642,14 +861,14 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 			}
 			auto memory = m_guest_bvh_memory.upper_bound(base);
 			if (memory == m_guest_bvh_memory.begin() || base - (--memory)->first >= memory->second) {
-				return false;
+				return (g_bda_fail_line = __LINE__, false);
 			}
 			add(base, memory->first + memory->second - base);
 		}
 		for (const auto& table: program.info.dma_record_tables) {
 			const auto& buffers = stage->resources->buffers;
 			if (table.buffer >= buffers.size()) {
-				return false;
+				return (g_bda_fail_line = __LINE__, false);
 			}
 			const auto records = DecodeNativeDescriptor<ShaderBufferResource>(buffers[table.buffer]);
 			const auto first   = records.Base48();
@@ -659,13 +878,13 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 			}
 			if (table.stride == sizeof(records.fields) && table.offset == 0) {
 				if (!AddBufferTable(records)) {
-					return false;
+					return (g_bda_fail_line = __LINE__, false);
 				}
 				continue;
 			}
 			if (bytes > MaxBufferBytes || !m_mapped_ranges.Contains(first, bytes) ||
 			    m_buffer_cache.IsRegionGpuModified(first, bytes)) {
-				return false;
+				return (g_bda_fail_line = __LINE__, false);
 			}
 			for (uint64_t offset = table.offset; offset + 12u <= bytes; offset += table.stride) {
 				ShaderBufferResource descriptor {};
@@ -674,7 +893,7 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 					continue;
 				}
 				if (descriptor.GetSize() > MaxBufferBytes) {
-					return false;
+					return (g_bda_fail_line = __LINE__, false);
 				}
 				add(descriptor.Base48(), descriptor.GetSize());
 			}
@@ -701,7 +920,7 @@ bool RenderContext::AddRecordReach(const ShaderStageRuntime& runtime) {
 	const auto&        program    = runtime.module->info;
 	Reach              reach;
 	if (program.info.dma_record_reach.empty() || !Reach::Unpack(program.info.dma_record_reach, reach)) {
-		return false;
+		return (g_bda_fail_line = __LINE__, false);
 	}
 	const auto readable = [this](uint64_t address, uint64_t size) {
 		return GuestRange {address, size}.Valid() && m_mapped_ranges.Contains(address, size) &&
@@ -712,11 +931,11 @@ bool RenderContext::AddRecordReach(const ShaderStageRuntime& runtime) {
 	const auto  descriptor = [&](const Reach::Descriptor& source, ShaderBufferResource& result) {
 		const auto index = uint64_t {source.user_sgpr} - program.user_data_base;
 		if (source.user_sgpr < program.user_data_base || index + 1u >= user_data.size()) {
-			return false;
+			return (g_bda_fail_line = __LINE__, false);
 		}
 		const auto pointer = user_data[index] | (uint64_t {user_data[index + 1u]} << 32u);
 		if (pointer > UINT64_MAX - source.offset || !readable(pointer + source.offset, sizeof(result.fields))) {
-			return false;
+			return (g_bda_fail_line = __LINE__, false);
 		}
 		std::memcpy(result.fields, reinterpret_cast<const void*>(pointer + source.offset), sizeof(result.fields));
 		return true;
@@ -728,7 +947,7 @@ bool RenderContext::AddRecordReach(const ShaderStageRuntime& runtime) {
 			return true;
 		}
 		if (!readable(buffer.Base48() + offset, size)) {
-			return false;
+			return (g_bda_fail_line = __LINE__, false);
 		}
 		std::memcpy(data, reinterpret_cast<const void*>(buffer.Base48() + offset), size);
 		return true;
@@ -754,7 +973,7 @@ bool RenderContext::AddRecordReach(const ShaderStageRuntime& runtime) {
 	    pointers.Stride() != sizeof(pointers.fields) || reach.record_size > 0x1000u ||
 	    !load(header, reach.header_offset, range.data(), sizeof(range)) || range[1] > MaxRecords ||
 	    range[0] > MaxIndex) {
-		return false;
+		return (g_bda_fail_line = __LINE__, false);
 	}
 	std::array<uint8_t, 0x1000> record {};
 	const auto                  field = [&](uint32_t offset) {
@@ -764,7 +983,7 @@ bool RenderContext::AddRecordReach(const ShaderStageRuntime& runtime) {
 	};
 	for (uint64_t index = range[0]; index < uint64_t {range[0]} + range[1]; index++) {
 		if (!load(records, index * reach.record_size, record.data(), reach.record_size)) {
-			return false;
+			return (g_bda_fail_line = __LINE__, false);
 		}
 		const auto threads = field(reach.threads_field);
 		const auto first   = field(reach.first_field);
@@ -777,7 +996,7 @@ bool RenderContext::AddRecordReach(const ShaderStageRuntime& runtime) {
 		std::array<uint32_t, 2> pointer {};
 		if (last > MaxOffset || entry > MaxIndex ||
 		    !load(pointers, uint64_t {entry} * sizeof(pointers.fields), pointer.data(), sizeof(pointer))) {
-			return false;
+			return (g_bda_fail_line = __LINE__, false);
 		}
 		const auto high = static_cast<int16_t>(pointer[1]);
 		uint64_t   low_offset  = UINT64_MAX;
@@ -791,7 +1010,7 @@ bool RenderContext::AddRecordReach(const ShaderStageRuntime& runtime) {
 				}
 			}
 			if (value > MaxOffset) {
-				return false;
+				return (g_bda_fail_line = __LINE__, false);
 			}
 			low_offset  = std::min(low_offset, uint64_t {value} & ~uint64_t {3});
 			high_offset = std::max(high_offset, ((value + last) & ~uint64_t {3}) + attribute.end);
@@ -805,7 +1024,7 @@ bool RenderContext::AddRecordReach(const ShaderStageRuntime& runtime) {
 			ShaderBufferResource target;
 			if (target_entry > MaxIndex ||
 			    !load(pointers, uint64_t {target_entry} * sizeof(target.fields), target.fields, sizeof(target.fields))) {
-				return false;
+				return (g_bda_fail_line = __LINE__, false);
 			}
 			const auto written = IndirectWriteTables::TargetRange(target);
 			add(written.address, written.size);
@@ -874,7 +1093,7 @@ bool RenderContext::GuestTlasHeader(const ShaderStageRuntime& runtime, const Ray
 		return true;
 	}
 	if (header_at == 0 || !readable(header_at, sizeof(header))) {
-		return false;
+		return (g_bda_fail_line = __LINE__, false);
 	}
 	std::memcpy(&header, reinterpret_cast<const void*>(header_at), sizeof(header));
 	return true;
@@ -1091,6 +1310,7 @@ void RenderContext::PrepareBda(bool may_write, bool full_sync) {
 	}();
 	m_buffer_cache.PrepareFaultBuffer();
 	if (may_write) {
+		if (BufferCache::BdaWriteTrackOn()) m_buffer_cache.PremarkBdaPages();
 		m_buffer_cache.NoteDeviceAddressUse();
 	}
 	std::shared_lock lock(m_mapped_ranges_mutex);
@@ -1106,6 +1326,11 @@ void RenderContext::PrepareBda(bool may_write, bool full_sync) {
 		m_bda_mapped_since_sync.clear();
 		m_buffer_cache.SynchronizeBuffersInRanges(m_mapped_ranges, false);
 		m_bda_sync_epochs = epochs;
+		g_bda_full_syncs++;
+	}
+	if (BdaStatsOn()) {
+		g_bda_prepares++;
+		LogBda();
 	}
 	m_fault_process_pending = true;
 	m_use_scan_pending      = true;
@@ -1126,10 +1351,15 @@ void RenderContext::RunGarbageCollector() {
 		m_use_scan_countdown = UseScanPeriod;
 		m_buffer_cache.ProcessUseBuffer();
 	}
-	if (m_indirect_write_tables.TakePendingWrites()) {
-		m_buffer_cache.ProcessWriteBuffer([this](std::span<const uint64_t> pages) {
-			m_indirect_write_tables.NoteWrites(pages);
+	const bool tables_pending = m_indirect_write_tables.TakePendingWrites();
+	const bool bda_scan       = BufferCache::BdaWriteTrackOn() && m_buffer_cache.TakeBdaWritesSinceScan();
+	if (tables_pending || bda_scan) {
+		m_buffer_cache.ProcessWriteBuffer([this, tables_pending, bda_scan](std::span<const uint64_t> pages) {
+			if (tables_pending) m_indirect_write_tables.NoteWrites(pages);
+			if (bda_scan) m_buffer_cache.NoteBdaWrittenPages(pages);
 		});
+	}
+	if (tables_pending) {
 		m_command_scheduler.DeferOperation([this] { m_buffer_cache.EndIndirectWrites(); });
 	}
 	m_texture_cache.ProcessDownloadImages();

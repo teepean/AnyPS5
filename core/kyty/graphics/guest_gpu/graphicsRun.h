@@ -19,6 +19,7 @@
 #include <semaphore>
 #include <span>
 #include <thread>
+#include <set>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -57,11 +58,32 @@ public:
 
 	[[nodiscard]] bool Pipelined() const noexcept { return m_pipelined; }
 	[[nodiscard]] uint64_t NextSequence() const noexcept { return m_emitted + 1; }
+	[[nodiscard]] bool     PriorityParseOn() const noexcept { return m_priority_parse; }
 	uint64_t               EmitOperation(GpuOperation&& operation);
-	void NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size, const void* value);
+	void NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size, const void* value, uint32_t lane = 0);
 	void ReadDecisionMemory(const volatile void* address, void* value, size_t size);
-	void                   WaitForExecution(uint64_t sequence) { m_executed.WaitFor(sequence); }
-	void WaitForExecution() { m_executed.WaitFor(m_emitted); }
+	void ReadDecisionMemoryImpl(const volatile void* address, void* value, size_t size);
+	// sr64-9f KYTY_DECISION_ASYNC=1 (parse thread): false when reading the decision value would wait for the GPU; a
+	// helper thread then makes it readable and the caller suspends only its queue (retried like a blocked WAIT_REG_MEM)
+	[[nodiscard]] bool DecisionReady(const volatile void* address, size_t size);
+	// KYTY_LANES (parse thread): the writers of the values that decision reads saw since the last clear, as waits on
+	// their lanes; a queue's satisfied wait hands them to its next operation
+	void ClearDecisionWaits() noexcept { m_decision_waits = {}; }
+	void TakeDecisionWaits(GpuLaneWaits& into) noexcept {
+		into.Merge(m_decision_waits);
+		m_decision_waits = {};
+	}
+	// a memory semaphore signal: waiters wait for the signalling queue's operations up to `sequence`
+	void NoteSemaphoreSignal(uint64_t address, uint32_t lane, uint64_t sequence);
+	void TakeSemaphoreWaits(uint64_t address, GpuLaneWaits& into) const;
+	// execution thread: the tick (lane-tagged) an executed operation recorded into
+	static void NoteExecutedTick(uint64_t sequence, uint64_t tick) noexcept;
+	[[nodiscard]] static uint64_t ExecutedTick(uint64_t sequence) noexcept;
+	// sr64-9f KYTY_PRIORITY_PARSE_THREAD: a parse thread waiting for execution gives up the parse lock meanwhile
+	void                   WaitForExecution(uint64_t sequence) { ParseUnlockedWaitFor(sequence); }
+	void WaitForExecution() { ParseUnlockedWaitFor(m_emitted); }
+	void ParseUnlockedWaitFor(uint64_t sequence);
+	[[nodiscard]] static bool IsPriorityQueueId(uint32_t queue_id);
 #if defined(ANYPS5_KYTY)
 	void NoteBlockedWait(uint64_t address, uint64_t size, uint64_t reference, uint64_t mask,
 	                     uint32_t function);
@@ -70,6 +92,14 @@ public:
 	void NoteBlockedWait(uint64_t address, uint64_t size);
 #endif
 	[[nodiscard]] bool OtherQueueWaitsOn(uint64_t address, uint64_t size) const;
+	[[nodiscard]] bool SubmissionsWaiting() const noexcept { return m_waiting_submissions.load(std::memory_order_relaxed) != 0; }
+	// KYTY_PARSE_RING_YIELD (libprosperopkg-80): the newest executed operation sequence, and whether a queue other than
+	// the one being parsed has a submission the parse thread could take now (not blocked on a wait)
+	[[nodiscard]] uint64_t ExecutedSequence() const noexcept { return m_executed.Load(); }
+	[[nodiscard]] bool     OtherQueueReady(uint64_t max_dwords = UINT64_MAX);
+	[[nodiscard]] bool     PriorityQueueReady();   // KYTY_PARSE_BOUNDARY_WAITS=2: a priority queue has a ready submission
+	[[nodiscard]] uint64_t WorkEpoch() const noexcept { return m_work_epoch.load(std::memory_order_acquire); }
+	[[nodiscard]] uint32_t PendingWriteOverlaps(uint64_t address, uint64_t size, uint64_t up_to);   // parse thread
 	[[nodiscard]] const GpuRegisterState& NeutralState() const noexcept { return m_neutral_state; }
 #if defined(ANYPS5_KYTY)
 
@@ -126,10 +156,22 @@ private:
 	Common::CondVar                                m_work_available;
 	Common::CondVar                                m_idle;
 	std::array<std::deque<Submission>, QueueCount> m_queues;
+	// sr64-9f KYTY_PRIORITY_PARSE_THREAD=1: the priority queues get their own parse thread; both parse threads hold
+	// m_parse_lock while they parse and release it only while they wait for execution, so parse-side state is still
+	// touched by one thread at a time, but a q82 submission no longer waits for the main parse thread to come round
+	bool         m_priority_parse = false;
+	std::mutex   m_parse_lock;
+	std::jthread m_priority_parser;
+	// sr64-9f review: priority submissions the priority parse thread popped and still parses (under m_queue_mutex);
+	// WaitForIdle waits for them too (m_submission_count no longer counts them)
+	uint32_t     m_priority_busy = 0;
+	static void  PriorityParseThreadRun(GuestGpu* gpu);
 	std::deque<Common::UniqueFunction<void>>       m_commands;
 	std::atomic_uint32_t                           m_pending_commands {0};
 	uint32_t                                       m_next_queue        = 0;
 	uint32_t                                       m_submission_count  = 0;
+	// m_submission_count for the parse thread's time slicing (KYTY_PARSE_SLICE_US), read without the queue lock
+	std::atomic<uint32_t>                          m_waiting_submissions {0};
 	bool                                           m_processing        = false;
 	bool                                           m_accepting         = true;
 	bool                                           m_stopping          = false;
@@ -180,13 +222,40 @@ private:
 		uint64_t address  = 0;
 		uint64_t size     = 0;
 		bool     known    = false;
+		uint8_t  lane     = 0;   // KYTY_LANES: the lane of the writing queue
 		uint8_t  value[8] = {};
 	};
+	// KYTY_LANES (parse thread): executed guest writes by address -> the tick they were recorded into
+	struct LaneWrite {
+		uint64_t address = 0;
+		uint64_t tick    = 0;
+	};
+	static constexpr size_t           LaneWriteSlots = 65536;
+	std::unique_ptr<LaneWrite[]>      m_lane_writes = std::make_unique<LaneWrite[]>(LaneWriteSlots);
+	void                              NoteLaneWrite(uint64_t address, uint64_t size, uint64_t sequence) noexcept;
+	[[nodiscard]] uint64_t            LaneWriteTick(uint64_t address, uint64_t size) const noexcept;
+	GpuLaneWaits                      m_decision_waits;
+	struct SemaphoreSignal {
+		uint64_t address  = 0;
+		uint64_t sequence = 0;
+		uint32_t lane     = 0;
+	};
+	std::vector<SemaphoreSignal>      m_semaphore_signals;
 
 	const bool                      m_pipelined;
 	const bool                      m_resolving;
 	Common::SpscQueue<GpuOperation> m_operations;
 	Common::SpscQueue<GpuOperation> m_resolved;
+	// sr64-9f KYTY_PRIORITY_QUEUES=<hex ids>: those queues' operations skip the parse -> resolve -> execute rings; the
+	// execution thread runs them before the next main operation (other queues' operations parsed earlier included), and
+	// the executed sequence it publishes stays the contiguous prefix (out-of-order ones wait in m_out_of_order)
+	Common::SpscQueue<GpuOperation> m_priority {1024};
+	std::atomic<uint64_t>           m_priority_pushed {0};
+	uint64_t                        m_priority_popped = 0;    // execution thread
+	uint64_t                        m_contiguous      = 0;    // execution thread
+	std::set<uint64_t>              m_out_of_order;           // execution thread
+	void                            RunPriorityOperations();  // execution thread
+	void                            PublishExecuted(uint64_t sequence, bool priority);
 	static constexpr size_t         TableTicketRing = 1024;
 	std::unique_ptr<Scout::Ticket[]> m_table_tickets = std::make_unique<Scout::Ticket[]>(TableTicketRing);
 	uint64_t                        m_table_ticket_next = 0;

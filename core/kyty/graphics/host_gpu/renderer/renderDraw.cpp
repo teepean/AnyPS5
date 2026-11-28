@@ -28,7 +28,10 @@
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/drawTemplates.h"
 #include "graphics/host_gpu/renderer/meshDrawSplit.h"
+#include "graphics/host_gpu/renderer/pipeline/imageHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/pipeline/graphicsTranslated.h"
+#include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "loader/systemContent.h"
@@ -70,9 +73,96 @@
 #include <xxhash.h>
 
 namespace Libs::Graphics {
+std::atomic<uint64_t> g_gpu_instance_draws {0};   // KYTY_GPU_INSTANCES draws served by a GPU record
+}
+
+namespace Libs::Graphics {
 
 namespace {
 uint32_t TableXprMode();
+
+// yotei/debug-markers (KYTY_GRAPHICS_TRANSLATED, pipeline/graphicsTranslated.h): a draw with a translated stage gets
+// Kyty's page table and fault buffer and both stages' user SGPRs at push-constant byte 128; the translation reads
+// guest memory through the page table, so the page table is prepared as for Kyty's DMA programs
+template <typename Command>
+void PushTranslated(RenderContext& context, Command& command, const PipelineCache::Pipeline& pipeline,
+                    std::span<const ShaderVertexInputInfo> vertex, const ShaderPixelInputInfo* pixel) {
+	const ShaderModule* geometry            = vertex.empty() ? nullptr : vertex.back().stage.module;
+	const ShaderModule* ps                  = pixel != nullptr ? pixel->stage.module : nullptr;
+	const bool          geometry_translated = geometry != nullptr && geometry->translated;
+	const bool          pixel_translated    = ps != nullptr && ps->translated;
+	for (size_t i = 0; i + 1 < vertex.size(); i++) {
+		static std::atomic_bool warned = false;
+		if (vertex[i].stage.module != nullptr && vertex[i].stage.module->translated && !warned.exchange(true)) {
+			std::printf("[kyty-gtrans] a translated module is not the last vertex stage (tessellation); only the "
+			            "last vertex stage and the pixel stage get their user SGPRs\n");
+		}
+	}
+	if (!geometry_translated && !pixel_translated) {
+		return;
+	}
+	GraphicsTranslated::Push                                        push {};
+	std::array<uint32_t, GraphicsTranslated::UserSlotDwords> slot {};
+	const auto copy_user = [&](const ShaderStageRuntime& runtime, uint32_t base, uint32_t* inline_user,
+	                           uint32_t& count, uint32_t inline_count) {
+		if (runtime.resources == nullptr) return;
+		const auto& user = runtime.resources->user_data;
+		count            = static_cast<uint32_t>(std::min<size_t>(user.size(), 32));
+		std::copy_n(user.begin(), count, slot.begin() + base);
+		std::copy_n(user.begin(), std::min<uint32_t>(count, inline_count), inline_user);
+	};
+	if (geometry != nullptr) copy_user(vertex.back().stage, 0, push.geometry_user, push.geometry_user_count, 10u);
+	if (ps != nullptr) copy_user(pixel->stage, 32, push.pixel_user, push.pixel_user_count, 8u);
+	// image-heap table bases (ResourceSnapshot::heap_bases): a translation forms Kyty's slot key as (T# address - base)
+	// >> 2, as EmitImageHeapEntry does with its key. Indexed by the heap root's rank: the k-th image of the module with
+	// heap set and indirect_root == its own index, in image order (sr64-fa, 12:27)
+	const auto copy_bases = [&](const ShaderStageRuntime& runtime, uint32_t base) {
+		if (runtime.resources == nullptr || runtime.module == nullptr) return;
+		const auto& bases  = runtime.resources->heap_bases;
+		const auto& images = runtime.module->info.info.images;
+		uint32_t    rank   = 0;
+		for (size_t i = 0; i < images.size() && rank < GraphicsTranslated::HeapBaseImages; i++) {
+			if (!images[i].heap || images[i].indirect_root != i) continue;
+			const uint64_t value      = i < bases.size() ? bases[i] : 0u;
+			slot[base + 2 * rank]     = static_cast<uint32_t>(value);
+			slot[base + 2 * rank + 1] = static_cast<uint32_t>(value >> 32u);
+			rank++;
+		}
+	};
+	if (geometry_translated) copy_bases(vertex.back().stage, GraphicsTranslated::HeapBaseDword);
+	if (pixel_translated) copy_bases(pixel->stage, GraphicsTranslated::HeapBaseDword + 32);
+	auto&      cache  = context.GetBufferCache();
+	// the translations' scalar snapshots (<name>.reach), as for sr64-fa's translated compute programs
+	const auto scalars = [&](const ShaderModule* module, const ShaderStageRuntime& runtime) -> uint64_t {
+		const auto* reach = GraphicsTranslated::Reach(module->id);
+		if (reach == nullptr || runtime.resources == nullptr) return 0;
+		return GraphicsTranslated::ScalarSnapshot(cache, *reach, runtime.resources->user_data);
+	};
+	if (geometry_translated) push.geometry_scalars = scalars(geometry, vertex.back().stage);
+	if (pixel_translated) push.pixel_scalars = scalars(ps, pixel->stage);
+	const auto offset = cache.StreamUpload(slot.data(), sizeof(slot), 256);
+	push.user         = cache.GetUtilityBuffer(MemoryUsage::Stream).BufferDeviceAddress() + offset;
+	push.pages        = cache.GetBdaPageTableBuffer()->BufferDeviceAddress();
+	push.faults       = cache.GetFaultBuffer()->BufferDeviceAddress();
+	push.use_words    = static_cast<uint32_t>(BufferCache::USE_BITMAP_OFFSET / sizeof(uint32_t));
+	push.flags        = (geometry_translated ? 1u : 0u) | (pixel_translated ? 2u : 0u);
+	bool may_write    = false;
+	for (const auto* module: {geometry_translated ? geometry : nullptr, pixel_translated ? ps : nullptr}) {
+		if (module == nullptr) continue;
+		may_write |= module->info.has_address_writes ||
+		             std::ranges::any_of(module->info.info.buffers, [](const auto& b) { return b.written; });
+	}
+	// light by default, as for sr64-fa's translated compute programs: the translation reads the memory Kyty's module
+	// binds (Kyty prepared those buffers for this draw), and a page outside the page table faults and is mapped after
+	// the submit; KYTY_GRAPHICS_TRANSLATED_FULL_SYNC=1 synchronizes every mapped range like Kyty's DMA programs
+	static const bool full_sync = [] {
+		const char* value = std::getenv("KYTY_GRAPHICS_TRANSLATED_FULL_SYNC");
+		return value != nullptr && value[0] == '1';
+	}();
+	context.PrepareBda(may_write, full_sync);
+	command.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, GraphicsTranslated::PushOffset, sizeof(push),
+	                      &push);
+}
 }
 
 std::pair<int32_t, uint32_t> ResolveDrawOffsets(uint32_t index_offset,
@@ -519,6 +609,8 @@ struct RenderExecutor::ResolvedDraw {
 	std::atomic_bool       busy {false};
 	enum : uint8_t { Ready, Pending, Failed };
 	std::atomic<uint8_t> state {Ready};
+	// KYTY_AHEAD_HEAP_WALK: only walks (programs.prewalks); executed as not prepared
+	bool prewalk = false;
 };
 
 struct RenderExecutor::ResolvedDrawRing {
@@ -558,6 +650,58 @@ void NoteFlatDefer(uint32_t words, uint32_t gpu_words) {
 }
 #endif
 
+// yotei/debug-markers: where the execute thread's full barriers come from, once per 10 s.
+void RenderExecutor::NoteBarrierStats() {
+	auto& s = m_barrier_stats;
+	if ((s.ops & 1023u) != 0) {
+		return;
+	}
+	const auto now   = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                 std::chrono::steady_clock::now().time_since_epoch())
+                                                 .count());
+	const auto frame = static_cast<uint64_t>(m_context.GetGpu().GetFrameNum());
+	if (s.last_ns == 0) {
+		s.last_ns    = now;
+		s.last_frame = frame;
+		return;
+	}
+	if (now - s.last_ns < 10'000'000'000ull) {
+		return;
+	}
+	const uint64_t frames = frame > s.last_frame ? frame - s.last_frame : 1u;
+	const auto     per    = [frames](uint64_t value) { return static_cast<double>(value) / static_cast<double>(frames); };
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "[kyty-barriers] summary of the last {:.1f} s, {} frames, per frame: guest operations {:.0f}, guest queue "
+	    "switches {:.0f}, dispatches {:.0f} (chained {:.0f}, of them across queues {:.0f}), hazard barriers before "
+	    "dispatches {:.0f}, indirect argument barriers {:.0f}, deferred dispatch barriers flushed by guest sync {:.0f}, "
+	    "by a draw {:.0f}, by a queue switch {:.0f}, by another operation {:.0f}; draws that left it pending {:.0f}, "
+	    "callbacks that left it pending {:.0f}; ordered-append dispatches split per group {:.0f} ({:.0f} groups, one "
+	    "Vulkan dispatch and barrier each); render passes begun {:.0f}, ended {:.0f}\n",
+	    static_cast<double>(now - s.last_ns) / 1e9, frames, per(s.ops), per(s.queue_switches), per(s.dispatches),
+	    per(s.chained), per(s.chained_across), per(s.hazard), per(s.indirect_barriers), per(s.flush_sync),
+	    per(s.flush_draw), per(s.flush_queue), per(s.flush_other), per(s.draws_unflushed),
+	    per(s.callbacks_unflushed), per(s.ordered_dispatches), per(s.ordered_groups),
+	    per(g_render_begins.exchange(0, std::memory_order_relaxed)), per(g_render_ends.exchange(0, std::memory_order_relaxed))));
+	std::string commands = fmt::format("[kyty-commands] per frame over the last {} frames:", frames);
+	for (size_t i = 0; i < std::size(CmdCounterNames); i++) {
+		const auto count = g_cmd_counts[i].exchange(0, std::memory_order_relaxed);
+		if (count != 0) {
+			commands += fmt::format(" {} {:.0f};", CmdCounterNames[i], per(count));
+		}
+	}
+	Log::WriteToConsoleAndLog(commands + "\n");
+	if (BarrierSitesOn()) {
+		Log::WriteToConsoleAndLog(BarrierSitesReport(static_cast<double>(frames)) + "\n");
+	}
+	s            = BarrierStats {};
+	s.last_ns    = now;
+	s.last_frame = frame;
+}
+
+bool RenderExecutor::IsPrewalk(const ResolvedDraw* resolved) noexcept {
+	return resolved != nullptr && resolved->prewalk;
+}
+
 void RenderExecutor::ReleaseResolvedDraw(ResolvedDraw* resolved) noexcept {
 	(void)WaitResolvedDraw(resolved);
 	resolved->busy.store(false, std::memory_order_release);
@@ -584,6 +728,7 @@ constexpr uint32_t RevalidationSampling = 16;
 struct alignas(64) ExecuteResolveCounters {
 	std::array<std::atomic<uint64_t>, 2>                                 used {};
 	std::array<std::atomic<uint64_t>, 2>                                 used_around {};
+	std::array<std::atomic<uint64_t>, 2>                                 used_heap {};
 	std::array<std::atomic<uint64_t>, 2>                                 table {};
 	std::atomic<uint64_t>                                                table_bare {0};
 	std::array<std::atomic<uint64_t>, 2>                                 unused {};
@@ -591,6 +736,9 @@ struct alignas(64) ExecuteResolveCounters {
 	std::array<std::array<std::atomic<uint64_t>, ExecuteCauses>, 2>      here {};
 	std::array<std::atomic<uint64_t>, 2>                                 here_ns {};
 	std::atomic<uint64_t>                                                revalidation_ns {0};
+	// execute-side resolution of operations the resolve thread refused, by its refusal (AheadRefusal)
+	std::array<std::array<std::atomic<uint64_t>, AheadRefusals>, 2>      refused_here {};
+	std::array<std::array<std::atomic<uint64_t>, AheadRefusals>, 2>      refused_here_ns {};
 };
 
 struct alignas(64) AheadResolveCounters {
@@ -602,6 +750,16 @@ struct alignas(64) AheadResolveCounters {
 
 ExecuteResolveCounters g_execute_resolve;
 AheadResolveCounters   g_ahead_resolve;
+#if defined(ANYPS5_KYTY)
+// KYTY_AHEAD_HEAP_WALK: walked operations whose reads revalidated (walks published) or not, by stale cause
+struct alignas(64) PrewalkCounters {
+	std::atomic<uint64_t>                              published {0};
+	std::array<std::atomic<uint64_t>, RefusedCauses>   stale {};
+	std::atomic<uint64_t>                              revalidation_ns {0};
+	std::atomic<uint64_t>                              slots {0};
+};
+PrewalkCounters g_prewalk_stats;
+#endif
 std::atomic<uint64_t>  g_resolve_line {0};
 
 void Bump(std::atomic<uint64_t>& counter, uint64_t value = 1) {
@@ -612,10 +770,25 @@ uint64_t Take(std::atomic<uint64_t>& counter) {
 	return counter.exchange(0, std::memory_order_relaxed);
 }
 
+thread_local uint8_t t_last_ahead_refusal = 0;
 void NoteAheadRefusal(bool dispatch, AheadRefusal refusal) {
 	Bump(g_ahead_resolve.refused[dispatch ? 1 : 0][static_cast<size_t>(refusal)]);
+	t_last_ahead_refusal = static_cast<uint8_t>(refusal);
 }
 }
+
+#if defined(ANYPS5_KYTY)
+// KYTY_AHEAD_HEAP_WALK: keep a slot whose programs the resolve thread only walked (it is executed as not prepared)
+bool RenderExecutor::TakePrewalkSlot(ResolvedDraw& slot) noexcept {
+	auto& programs = slot.programs;
+	if (!programs.prewalk_mode || programs.prewalk_count == 0 || programs.reads.Failed()) return false;
+	slot.prewalk        = true;
+	slot.compute_module = nullptr;
+	slot.busy.store(true, std::memory_order_relaxed);
+	Bump(g_prewalk_stats.slots);
+	return true;
+}
+#endif
 
 void RenderExecutor::NoteAhead(bool dispatch, AheadNote note, uint64_t ns) noexcept {
 	const size_t kind = dispatch ? 1 : 0;
@@ -627,16 +800,51 @@ void RenderExecutor::NoteAhead(bool dispatch, AheadNote note, uint64_t ns) noexc
 	Bump(g_ahead_resolve.ns[kind], ns);
 }
 
-void RenderExecutor::BeginAheadOperation(ResolvedDraw* resolved, AheadNote note) noexcept {
+uint8_t RenderExecutor::TakeAheadRefusal() noexcept {
+	return std::exchange(t_last_ahead_refusal, uint8_t {0});
+}
+
+void RenderExecutor::BeginAheadOperation(ResolvedDraw* resolved, AheadNote note, uint8_t refusal) noexcept {
+#if defined(ANYPS5_KYTY)
+	// KYTY_AHEAD_HEAP_WALK: an operation the resolve thread only walked runs as not prepared; its walks are published to
+	// MaterializeResources once their reads revalidated
+	ResolvedDraw* walked = nullptr;
+	if (resolved != nullptr && resolved->prewalk) {
+		walked   = WaitResolvedDraw(resolved);
+		resolved = nullptr;
+	}
+#endif
 	UseResolvedDraw(resolved);
 	m_ahead_note     = note;
+	m_ahead_refusal  = refusal;
 	m_ahead_present  = m_resolved_draw != nullptr;
 	m_ahead_dispatch = m_ahead_present && m_resolved_draw->compute_module != nullptr;
 	m_ahead_taken    = false;
 	m_ahead_table    = false;
+#if defined(ANYPS5_KYTY)
+	if (walked != nullptr) {
+		const bool sampled = m_revalidations++ % RevalidationSampling == 0;
+		const auto begin   = sampled ? Common::SteadyNs() : 0;
+		if (walked->programs.reads.StillValid() && !walked->programs.reads.HasDescriptorRefresh()) {
+			ShaderRecompiler::IR::SetPrewalkedSrts(
+			    std::span(walked->programs.prewalks).first(walked->programs.prewalk_count));
+			m_prewalks_published = true;
+			Bump(g_prewalk_stats.published);
+		} else {
+			Bump(g_prewalk_stats.stale[static_cast<size_t>(walked->programs.reads.Stale())]);
+		}
+		if (sampled) Bump(g_prewalk_stats.revalidation_ns, (Common::SteadyNs() - begin) * RevalidationSampling);
+	}
+#endif
 }
 
 void RenderExecutor::EndAheadOperation() noexcept {
+#if defined(ANYPS5_KYTY)
+	if (m_prewalks_published) {
+		ShaderRecompiler::IR::SetPrewalkedSrts({});
+		m_prewalks_published = false;
+	}
+#endif
 	if (m_ahead_present && !m_ahead_taken) {
 		const size_t kind = m_ahead_dispatch ? 1 : 0;
 		Bump(m_ahead_table ? g_execute_resolve.table[kind] : g_execute_resolve.unused[kind]);
@@ -659,15 +867,89 @@ RenderExecutor::ExecuteCause RenderExecutor::MissingAheadCause() const noexcept 
 	}
 }
 
+// KYTY_AHEAD_IMAGE_HEAP: take the image heap requests the resolve thread made, in order, and compare each result
+// with the prediction it materialized with (simnJS f474daa3af)
+namespace {
+
+// KYTY_E5_CEILING: replace the first not yet patched {count, address lo, address hi} triple of the predicted slot buffer
+// in the stages' flattened SRTs with the one Execute acquired
+bool PatchHeapTriple(ProgramResolution& programs, std::vector<std::pair<uint32_t, size_t>>& patched, uint32_t old_count,
+                     uint64_t old_slots, uint32_t new_count, uint64_t new_slots) {
+	const std::array<uint32_t, 3> from {old_count, static_cast<uint32_t>(old_slots), static_cast<uint32_t>(old_slots >> 32u)};
+	for (uint32_t stage = 0; stage < programs.stages; ++stage) {
+		auto& words = programs.resources[stage].flattened_srt;
+		for (size_t at = 0; at + 3u <= words.size(); ++at) {
+			if (words[at] != from[0] || words[at + 1u] != from[1] || words[at + 2u] != from[2]) continue;
+			if (std::ranges::find(patched, std::pair<uint32_t, size_t> {stage, at}) != patched.end()) continue;
+			words[at]      = new_count;
+			words[at + 1u] = static_cast<uint32_t>(new_slots);
+			words[at + 2u] = static_cast<uint32_t>(new_slots >> 32u);
+			patched.emplace_back(stage, at);
+			return true;
+		}
+	}
+	return false;
+}
+
+}
+
+bool RenderExecutor::ReplayAheadHeap(ProgramResolution& programs, bool dispatch) {
+	if (programs.refreshed_words) return false;
+	auto& heap = m_context.GetImageHeap();
+	if (!dispatch) heap.BeginDraw();
+	std::vector<std::pair<uint32_t, size_t>> patched;
+	for (const auto& acquisition: programs.heap) {
+		ShaderRecompiler::IR::ImageHeapView view;
+		auto                                request = acquisition.request;
+		request.root                                = &acquisition.root;
+		const bool acquired = acquisition.list ? heap.AcquireList({.owner    = acquisition.owner,
+		                                                           .resource = acquisition.resource,
+		                                                           .root     = &acquisition.root,
+		                                                           .values   = acquisition.values},
+		                                                          view)
+		                                       : heap.Acquire(request, view);
+		const auto& predicted = acquisition.predicted;
+		if (acquired != predicted.acquired) {
+			ImageHeapPredictions::s_replay_acquired.fetch_add(1, std::memory_order_relaxed);
+			return false;
+		}
+		if (acquired && !std::ranges::equal(view.kinds, predicted.kinds)) {
+			ImageHeapPredictions::s_replay_kinds.fetch_add(1, std::memory_order_relaxed);
+			return false;
+		}
+		if (acquired && (view.slots != predicted.slots || view.slot_count != predicted.slot_count)) {
+			if (E5CeilingOn() && !acquisition.list) {
+				if (PatchHeapTriple(programs, patched, predicted.slot_count, predicted.slots, view.slot_count, view.slots)) {
+					ImageHeapPredictions::s_replay_patched.fetch_add(1, std::memory_order_relaxed);
+					continue;
+				}
+				ImageHeapPredictions::s_replay_patch_missing.fetch_add(1, std::memory_order_relaxed);
+			}
+			ImageHeapPredictions::s_replay_slots.fetch_add(1, std::memory_order_relaxed);
+			return false;
+		}
+		ImageHeapPredictions::s_replay_exact.fetch_add(1, std::memory_order_relaxed);
+	}
+	return true;
+}
+
 bool RenderExecutor::RevalidateAhead(ResolvedDraw& resolved, bool dispatch) {
 	const bool sampled = m_revalidations++ % RevalidationSampling == 0;
 	const auto begin   = sampled ? Common::SteadyNs() : 0;
 #if defined(ANYPS5_KYTY)
-	const bool valid = dispatch ? resolved.programs.Revalidate(true, &resolved.compute_module->info)
-	                            : resolved.programs.Revalidate();
+	bool valid = dispatch ? resolved.programs.Revalidate(true, &resolved.compute_module->info)
+	                      : resolved.programs.Revalidate();
 #else
-	const bool valid = dispatch ? resolved.programs.Revalidate(true) : resolved.programs.Revalidate();
+	bool valid = dispatch ? resolved.programs.Revalidate(true) : resolved.programs.Revalidate();
 #endif
+	if (valid && !resolved.programs.heap.empty()) {
+		valid = ReplayAheadHeap(resolved.programs, dispatch);
+		if (valid) {
+			Bump(g_execute_resolve.used_heap[dispatch ? 1 : 0]);
+		} else {
+			resolved.programs.reads.MarkStale(StaleRead::ImageHeap);
+		}
+	}
 	if (sampled) Bump(g_execute_resolve.revalidation_ns, (Common::SteadyNs() - begin) * RevalidationSampling);
 	const size_t kind = dispatch ? 1 : 0;
 	if (valid) {
@@ -683,8 +965,19 @@ const ShaderModule* RenderExecutor::ResolveComputeHere(const HW::ComputeShaderIn
                                                        ShaderComputeInputInfo&      input_info) {
 	const auto begin  = Common::SteadyNs();
 	const auto* module = m_context.GetPipelineCache().GetComputeProgram(regs, input_info);
-	Bump(g_execute_resolve.here_ns[1], Common::SteadyNs() - begin);
+	const auto took = Common::SteadyNs() - begin;
+	Bump(g_execute_resolve.here_ns[1], took);
 	Bump(g_execute_resolve.here[1][static_cast<size_t>(m_execute_cause)]);
+	if (m_execute_cause == ExecuteCause::NotPrepared && m_ahead_refusal < AheadRefusals) {
+		Bump(g_execute_resolve.refused_here[1][m_ahead_refusal]);
+		Bump(g_execute_resolve.refused_here_ns[1][m_ahead_refusal], took);
+		if (SeqTraceOn()) {
+			std::fprintf(stderr, "[kyty-seqtrace] seq=%llu q%u dispatch refusal=%u us=%.1f hash=%016llx\n",
+			             static_cast<unsigned long long>(s_exec_sequence), s_exec_queue, static_cast<unsigned>(m_ahead_refusal),
+			             static_cast<double>(took) / 1e3,
+			             static_cast<unsigned long long>(module != nullptr ? module->info.shader_hash : 0));
+		}
+	}
 	return module;
 }
 
@@ -712,14 +1005,14 @@ void RenderExecutor::LogResolveSummary() {
 		uint64_t                            here_total = 0;
 		for (size_t i = 0; i < ExecuteCauses; i++) here_total += here[i] = Take(g_execute_resolve.here[kind][i]);
 		return fmt::format(
-		    "ahead used {} (read around GPU writes {}), dropped for the table path {}, dropped unused {}, refused by "
-		    "revalidation {} (shape {}, failed {}, zero test {}, CPU write {}, GPU write {}, strict read {}, GPU write since "
-		    "the read around it {}); resolved by execute {} (table hint skip {}, revalidation {}, not prepared {}, again in "
-		    "the operation {}, other {}){}",
+		    "ahead used {} (read around GPU writes {}, image heap taken at execution {}), dropped for the table path {}, "
+		    "dropped unused {}, refused by revalidation {} (shape {}, failed {}, zero test {}, CPU write {}, GPU write {}, "
+		    "strict read {}, GPU write since the read around it {}, image heap changed {}); resolved by execute {} (table "
+		    "hint skip {}, revalidation {}, not prepared {}, again in the operation {}, other {}){}",
 		    Take(g_execute_resolve.used[kind]), Take(g_execute_resolve.used_around[kind]),
-		    Take(g_execute_resolve.table[kind]), Take(g_execute_resolve.unused[kind]), refused_total, refused[0],
-		    refused[1], refused[2], refused[3], refused[4], refused[5], refused[6], here_total, here[0], here[1], here[2],
-		    here[3], here[4],
+		    Take(g_execute_resolve.used_heap[kind]), Take(g_execute_resolve.table[kind]),
+		    Take(g_execute_resolve.unused[kind]), refused_total, refused[0], refused[1], refused[2], refused[3], refused[4],
+		    refused[5], refused[6], refused[7], here_total, here[0], here[1], here[2], here[3], here[4],
 		    kind == 0 ? fmt::format(", table path with nothing prepared {}", Take(g_execute_resolve.table_bare))
 		              : std::string {});
 	};
@@ -732,6 +1025,86 @@ void RenderExecutor::LogResolveSummary() {
 		                   Take(g_ahead_resolve.prepared[kind]), total, refused[1], refused[2], refused[3], refused[4],
 		                   refused[5], refused[6], refused[7], refused[8], refused[9], refused[0]);
 	};
+	std::string by_refusal;
+	{
+		static constexpr const char* Names[] = {"none", "read", "stage", "compiling", "shape", "calls",
+		                                        "image heap", "materialize", "variant", "GPU read variant"};
+		static_assert(std::size(Names) == AheadRefusals);
+		for (size_t kind = 0; kind < 2; kind++) {
+			for (size_t i = 0; i < AheadRefusals; i++) {
+				const auto count = Take(g_execute_resolve.refused_here[kind][i]);
+				const auto ns    = Take(g_execute_resolve.refused_here_ns[kind][i]);
+				if (count == 0) continue;
+				by_refusal += fmt::format("{}{} {} {:.2f} ms ({} per frame, {:.1f} us each)", by_refusal.empty() ? "" : ", ",
+				                          kind == 0 ? "draws" : "dispatches", Names[i], per_frame(ns),
+				                          frames != 0 ? count / frames : 0, static_cast<double>(ns) / 1e3 / static_cast<double>(count));
+			}
+		}
+	}
+	if (!by_refusal.empty()) {
+		Log::WriteToConsoleAndLog(fmt::format("[kyty-resolve] execute resolution per frame by the resolve thread's refusal: {}\n",
+		                                      by_refusal));
+	}
+	Log::WriteToConsoleAndLog(fmt::format("[kyty-resolve] image heap per frame: {}\n", TakeImageHeapTimes(frames)));
+	Log::WriteToConsoleAndLog(fmt::format("[kyty-heap-census] {}\n", m_context.GetImageHeap().Census(frames)));
+	Log::WriteToConsoleAndLog(fmt::format("[kyty-heap-precheck] {}\n", TakeHeapPrecheckCounts(frames)));
+	Log::WriteToConsoleAndLog(fmt::format("[kyty-tex-gc] {}\n", TakeTextureGcCounts(frames)));
+#if defined(ANYPS5_KYTY)
+	{
+		// KYTY_AHEAD_HEAP_WALK
+		const auto slots     = Take(g_prewalk_stats.slots);
+		const auto published = Take(g_prewalk_stats.published);
+		const auto taken     = ShaderRecompiler::IR::TakePrewalksTaken();
+		const auto reval_ns  = Take(g_prewalk_stats.revalidation_ns);
+		std::string stale;
+		static constexpr const char* StaleNames[] = {"none", "failed", "zero test", "CPU write", "GPU write", "strict",
+		                                             "around GPU write", "image heap"};
+		static_assert(std::size(StaleNames) == RefusedCauses);
+		for (size_t i = 0; i < RefusedCauses; i++) {
+			if (const auto count = Take(g_prewalk_stats.stale[i]); count != 0)
+				stale += fmt::format("{}{} {:.1f}", stale.empty() ? "" : ", ", StaleNames[i],
+				                     frames != 0 ? static_cast<double>(count) / static_cast<double>(frames) : 0.0);
+		}
+		if (slots != 0 || published != 0 || taken != 0) {
+			const auto per = [&](uint64_t v) { return frames != 0 ? static_cast<double>(v) / static_cast<double>(frames) : 0.0; };
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "[kyty-resolve] heap walks ahead per frame: {:.1f} walked operations, {:.1f} revalidated and published, "
+			    "{:.1f} walks taken by execute; stale: {}; revalidation {:.2f} ms\n",
+			    per(slots), per(published), per(taken), stale.empty() ? "none" : stale, per(reval_ns) / 1e6));
+		}
+	}
+#endif
+	if (AheadImageHeapOn()) {
+		const auto take = [](std::atomic<uint64_t>& value) { return value.exchange(0, std::memory_order_relaxed); };
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "[kyty-resolve] image heap predictions per frame: known {:.0f}, table unknown {:.0f}, list unknown {:.0f}, lock "
+		    "busy {:.0f}; replays: exact {:.0f}, same kinds other slots {:.0f}, other kinds {:.0f}, acquired differs {:.0f}; "
+		    "unknown tables published for another root {:.0f}; E5 ceiling: patched {:.0f}, patch missing {:.0f}\n",
+		    frames != 0 ? static_cast<double>(take(ImageHeapPredictions::s_known)) / static_cast<double>(frames) : 0.0,
+		    frames != 0 ? static_cast<double>(take(ImageHeapPredictions::s_table_unknown)) / static_cast<double>(frames) : 0.0,
+		    frames != 0 ? static_cast<double>(take(ImageHeapPredictions::s_list_unknown)) / static_cast<double>(frames) : 0.0,
+		    frames != 0 ? static_cast<double>(take(ImageHeapPredictions::s_lock_busy)) / static_cast<double>(frames) : 0.0,
+		    frames != 0 ? static_cast<double>(take(ImageHeapPredictions::s_replay_exact)) / static_cast<double>(frames) : 0.0,
+		    frames != 0 ? static_cast<double>(take(ImageHeapPredictions::s_replay_slots)) / static_cast<double>(frames) : 0.0,
+		    frames != 0 ? static_cast<double>(take(ImageHeapPredictions::s_replay_kinds)) / static_cast<double>(frames) : 0.0,
+		    frames != 0 ? static_cast<double>(take(ImageHeapPredictions::s_replay_acquired)) / static_cast<double>(frames)
+		                : 0.0,
+		    frames != 0 ? static_cast<double>(take(ImageHeapPredictions::s_table_root_mismatch)) / static_cast<double>(frames)
+		                : 0.0,
+		    frames != 0 ? static_cast<double>(take(ImageHeapPredictions::s_replay_patched)) / static_cast<double>(frames) : 0.0,
+		    frames != 0 ? static_cast<double>(take(ImageHeapPredictions::s_replay_patch_missing)) / static_cast<double>(frames)
+		                : 0.0));
+	}
+	if (const auto [count, ns] = Libs::LibKernel::Memory::TakeExecuteSyncReadbacks(); count != 0) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "[kyty-resolve] execute-thread synchronous readbacks of specialization memory: {:.1f} per frame, {:.2f} ms per "
+		    "frame, {:.0f} us each\n",
+		    frames != 0 ? static_cast<double>(count) / static_cast<double>(frames) : 0.0, per_frame(ns),
+		    static_cast<double>(ns) / 1e3 / static_cast<double>(count)));
+	}
+	if (auto programs = TakeExecuteProgramTimes(frames); !programs.empty()) {
+		Log::WriteToConsoleAndLog(fmt::format("[kyty-resolve] execute GetProgram per frame: {}\n", programs));
+	}
 	const auto draws_here      = Take(g_execute_resolve.here_ns[0]);
 	const auto dispatches_here = Take(g_execute_resolve.here_ns[1]);
 	const auto draws_ahead     = Take(g_ahead_resolve.ns[0]);
@@ -744,11 +1117,23 @@ void RenderExecutor::LogResolveSummary() {
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "[kyty-resolve] summary of the last {:.1f} s, {} frames: draws: {}; dispatches: {}; resolve thread: draws {}, "
 	    "skipped by the table hint {}; dispatches {}; walker loads on GPU written pages: read around GPU writes {}, "
-	    "refused on GPU written lines {}, pages refused for images {}; ms per frame: execute resolution {:.2f} (draws "
+	    "refused on GPU written lines {}, pages refused for images {}; execute walker loads on protected pages: dword "
+	    "not protected {}, not GPU modified {}, texture GPU modified {}, mirrored {}, mirror refused {}, backing {}; "
+	    "mirrored-read GPU waits {} ({:.2f} ms per frame); execute walker pages: backing {}, per load {} (line fast {}); "
+	    "execute walker loads {} (line fast {}), sampled per-load path {:.0f} ns each, est. {:.2f} ms per frame; ms per "
+	    "frame: execute resolution {:.2f} (draws "
 	    "{:.2f}, dispatches {:.2f}), execute revalidation {:.2f}, resolve thread resolution {:.2f} (draws {:.2f}, "
 	    "dispatches {:.2f})\n",
 	    static_cast<double>(now - last) / 1e9, frames, execute_draws, execute_dispatches, ahead_draws,
 	    Take(g_ahead_resolve.table_skips), ahead_dispatches, around.read, around.gpu_bytes, around.image_page,
+	    around.here_unprotected, around.here_not_gpu, around.here_texture, around.here_mirror_ok,
+	    around.here_mirror_failed, around.here_backing, around.mirror_waits, per_frame(around.mirror_wait_ns),
+	    around.pages_backing, around.pages_per_load, around.line_fast_pages, around.loads_here, around.line_fast_loads,
+	    around.load_samples != 0 ? static_cast<double>(around.load_sample_ns) / static_cast<double>(around.load_samples) : 0.0,
+	    around.load_samples != 0
+	        ? per_frame(static_cast<uint64_t>(static_cast<double>(around.load_sample_ns) / static_cast<double>(around.load_samples) *
+	                                          static_cast<double>(around.loads_here)))
+	        : 0.0,
 	    per_frame(draws_here + dispatches_here),
 	    per_frame(draws_here), per_frame(dispatches_here), per_frame(Take(g_execute_resolve.revalidation_ns)),
 	    per_frame(draws_ahead + dispatches_ahead), per_frame(draws_ahead), per_frame(dispatches_ahead)));
@@ -1602,8 +1987,15 @@ RenderExecutor::ResolvedDraw* RenderExecutor::ResolveDrawAhead(
 	}
 	auto& draw = NextResolvedDraw();
 	draw.state.store(ResolvedDraw::Ready, std::memory_order_relaxed);
+	draw.prewalk = false;
 	if (!ResolveDrawPrograms(draw, context, user_config, shaders, indirect_offsets, indirect_draw, context_id,
 	                         user_config_id)) {
+#if defined(ANYPS5_KYTY)
+		if (TakePrewalkSlot(draw)) {
+			NoteAheadRefusal(false, AheadRefusal::ImageHeap);
+			return &draw;
+		}
+#endif
 		NoteAheadRefusal(false, draw.programs.reads.Refusal());
 		return nullptr;
 	}
@@ -1691,6 +2083,7 @@ RenderExecutor::ResolvedDraw* RenderExecutor::ResolveDispatchAhead(const HW::Con
 	}
 	auto& slot = NextResolvedDraw();
 	slot.state.store(ResolvedDraw::Ready, std::memory_order_relaxed);
+	slot.prewalk = false;
 	slot.programs.Reset();
 	ValueInitialize(slot.compute);
 	slot.compute.async_compute = async_compute;
@@ -1705,6 +2098,12 @@ RenderExecutor::ResolvedDraw* RenderExecutor::ResolveDispatchAhead(const HW::Con
 	    m_context.GetPipelineCache().GetComputeProgramAhead(cs_regs, slot.compute, slot.programs);
 	if (slot.programs.reads.Failed() || slot.compute_module == nullptr) {
 		slot.compute_module = nullptr;
+#if defined(ANYPS5_KYTY)
+		if (TakePrewalkSlot(slot)) {
+			NoteAheadRefusal(true, AheadRefusal::ImageHeap);
+			return &slot;
+		}
+#endif
 		NoteAheadRefusal(true, slot.programs.reads.Refusal());
 		return nullptr;
 	}
@@ -1722,6 +2121,7 @@ RenderExecutor::ResolvedDraw* RenderExecutor::ResolveIndirectDispatchAhead(
 	}
 	auto& slot = NextResolvedDraw();
 	slot.state.store(ResolvedDraw::Ready, std::memory_order_relaxed);
+	slot.prewalk = false;
 	slot.programs.Reset();
 	ValueInitialize(slot.compute);
 	slot.compute.async_compute = async_compute;
@@ -1735,6 +2135,12 @@ RenderExecutor::ResolvedDraw* RenderExecutor::ResolveIndirectDispatchAhead(
 	    m_context.GetPipelineCache().GetComputeProgramAhead(cs_regs, slot.compute, slot.programs);
 	if (slot.programs.reads.Failed() || slot.compute_module == nullptr) {
 		slot.compute_module = nullptr;
+#if defined(ANYPS5_KYTY)
+		if (TakePrewalkSlot(slot)) {
+			NoteAheadRefusal(true, AheadRefusal::ImageHeap);
+			return &slot;
+		}
+#endif
 		NoteAheadRefusal(true, slot.programs.reads.Refusal());
 		return nullptr;
 	}
@@ -1776,12 +2182,37 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, bool shaders_
 		m_context.GetImageHeap().BeginDraw();
 		const auto begin = Common::SteadyNs();
 		m_context.GetPipelineCache().GetGraphicsPrograms(buffer, state);
-		Bump(g_execute_resolve.here_ns[0], Common::SteadyNs() - begin);
+		const auto took = Common::SteadyNs() - begin;
+		Bump(g_execute_resolve.here_ns[0], took);
 		Bump(g_execute_resolve.here[0][static_cast<size_t>(m_execute_cause)]);
+		if (m_execute_cause == ExecuteCause::NotPrepared && m_ahead_refusal < AheadRefusals) {
+			Bump(g_execute_resolve.refused_here[0][m_ahead_refusal]);
+			Bump(g_execute_resolve.refused_here_ns[0][m_ahead_refusal], took);
+			if (SeqTraceOn()) {
+				const auto* vs_module = state.vertex_info[0].stage.module;
+				const auto* ps_module = state.ps_active ? state.ps_input_info.stage.module : nullptr;
+				std::fprintf(stderr, "[kyty-seqtrace] seq=%llu q%u draw refusal=%u us=%.1f hash=%016llx ps=%016llx\n",
+				             static_cast<unsigned long long>(s_exec_sequence), s_exec_queue,
+				             static_cast<unsigned>(m_ahead_refusal), static_cast<double>(took) / 1e3,
+				             static_cast<unsigned long long>(vs_module != nullptr ? vs_module->info.shader_hash : 0),
+				             static_cast<unsigned long long>(ps_module != nullptr ? ps_module->info.shader_hash : 0));
+			}
+		}
 	}
 	if (state.vertex_info[0].stage.module == nullptr) {
 		return false;
 	}
+#if defined(ANYPS5_KYTY)
+	// yotei/debug-markers: draws show in the GPU-stall report too: vertex shader hash with bit 61, pixel with bit 62
+	{
+		auto&      scheduler = m_context.GetCommandScheduler();
+		const auto tick      = scheduler.CurrentTick();
+		scheduler.GetMasterSemaphore().NoteWork(tick, state.vertex_info[0].stage.module->info.shader_hash | (uint64_t {1} << 61));
+		if (state.ps_active && state.ps_input_info.stage.module != nullptr) {
+			scheduler.GetMasterSemaphore().NoteWork(tick, state.ps_input_info.stage.module->info.shader_hash | (uint64_t {1} << 62));
+		}
+	}
+#endif
 	const auto& vp = buffer.GetRegisters().GetScreenViewport();
 	if ((vp.screen_scissor_right <= vp.screen_scissor_left ||
 	     vp.screen_scissor_bottom <= vp.screen_scissor_top) &&
@@ -2120,6 +2551,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		stage_runtimes[runtime_count - 1] = &state.ps_input_info.stage;
 	}
 	const auto    runtimes        = std::span {stage_runtimes.data(), runtime_count};
+	if (GraphicsTranslated::DrawHooksOn()) {
+		GraphicsTranslated::NoteDraw(vertex_stages, state.ps_active ? &state.ps_input_info : nullptr);
+	}
 	const bool    state_templates = DrawStateTemplatesEnabled();
 	uint64_t      template_key    = 0;
 	DrawTemplate* draw_template   = nullptr;
@@ -2297,6 +2731,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	if (!mesh_active) {
 		CommitIndexBuffer(vk_buffer, index_binding);
 	}
+	if (GraphicsTranslated::TranslatedOn()) {
+		PushTranslated(m_context, vk_buffer, pipeline, vertex_stages, state.ps_active ? &state.ps_input_info : nullptr);
+	}
 	using ShaderRecompiler::IR::PushData;
 	const auto draw_dwords =
 	    PushData::GraphicsDrawDwords(mesh_active, state.ps_input_info.object_primitive_id);
@@ -2344,11 +2781,25 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	if (state.ps_active && HasShaderBufferWrites(state.ps_input_info.stage)) {
 		shader_write_stages |= vk::PipelineStageFlagBits::eFragmentShader;
 	}
-	if (shader_write_stages && !buffer.HasPendingShaderWrites()) {
+	const uint64_t begins_before = g_render_begins.load(std::memory_order_relaxed);
+	const bool     write_break   = shader_write_stages && !buffer.HasPendingShaderWrites();
+	if (write_break) {
 		buffer.EndRendering();
 		ShaderWriteHazardBarrier(vk_buffer, shader_write_stages);
 	}
 	buffer.BeginRendering(rendering);
+	const bool debug_marker = DebugMarkersEnabled();
+	if (debug_marker) {
+		const uint64_t ps_address = state.ps_active ? buffer.GetShaders().GetPs().ps_regs.data_addr : 0;
+		// yotei/debug-markers attribution flags: W = shader buffer writes broke the render pass and added a hazard
+		// barrier, R = this draw began a new render pass, F = attachment feedback loop aspects are set
+		std::array<char, 24> detail {};
+		std::snprintf(detail.data(), detail.size(), "q%u%s%s%s", m_guest_queue, write_break ? " W" : "",
+		              g_render_begins.load(std::memory_order_relaxed) != begins_before ? " R" : "",
+		              feedback_aspects ? " F" : "");
+		vk_buffer.beginDebugLabel(state.ps_active ? "ps" : "draw",
+		                          ps_address != 0 ? ShaderHashAt(ps_address) : 0, detail.data(), m_guest_marker);
+	}
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
 	if (mesh_task) {
 		vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
@@ -2363,6 +2814,14 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			}
 			vk_buffer.drawMeshTasksEXT(mesh_groups, count, 1);
 		});
+	} else if (args_buffer.first == nullptr && m_gpu_instance_record.buffer) {
+		if (draw.indexed) {
+			vk_buffer.drawIndexedIndirect(m_gpu_instance_record.buffer, m_gpu_instance_record.offset, 1,
+			                              sizeof(vk::DrawIndexedIndirectCommand));
+		} else {
+			vk_buffer.drawIndirect(m_gpu_instance_record.buffer, m_gpu_instance_record.offset, 1,
+			                       sizeof(vk::DrawIndirectCommand));
+		}
 	} else if (args_buffer.first == nullptr) {
 		EmitDrawPrimitives(ucfg, vk_buffer, draw, emit);
 	} else if (count_buffer.first != nullptr) {
@@ -2381,6 +2840,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	} else {
 		vk_buffer.drawIndirect(args_buffer.first->Handle(), args_buffer.second,
 		                       emit.indirect.count, emit.indirect.stride);
+	}
+	if (debug_marker) {
+		vk_buffer.endDebugLabel();
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);
@@ -2528,7 +2990,19 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 		index_source.size      = expanded_indices.size() * sizeof(uint16_t);
 	}
 
-	const DrawCallInfo draw {true, args.index_count, args.instance_count};
+	uint32_t   instance_count = args.instance_count;
+	uint64_t   gpu_instances  = args.gpu_instance_address;
+	if (gpu_instances != 0 && (args.indirect.address != 0 || state.vertex_info[0].stage.module == nullptr ||
+	                           state.vertex_info[0].stage.module->info.stage == ShaderType::Mesh ||
+	                           ucfg.GetPrimType() == Prospero::PrimitiveType::kQuadListLegacy)) {
+		instance_count = *reinterpret_cast<const volatile uint32_t*>(gpu_instances);
+		gpu_instances  = 0;
+		if (instance_count == 0) {
+			ResetBindings();
+			return true;
+		}
+	}
+	const DrawCallInfo draw {true, args.index_count, instance_count};
 	if (!PrepareDrawRenderState(buffer, shaders_resolved, draw, state)) {
 		ResetBindings();
 		return true;
@@ -2537,11 +3011,44 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 	LogDrawStateIfNeeded(buffer, draw, state, *m_draw_targets, args.index_type_and_size, args.index_addr);
 	const auto emit = ResolveDrawEmit(ucfg, state.vertex_info[0], args.offset_source,
 	                                  args.base_vertex, args.first_instance, args.indirect);
+	if (emit && gpu_instances != 0) {
+		const std::array<uint32_t, 5> record {args.index_count, 0u, 0u, static_cast<uint32_t>(emit->vertex_offset),
+		                                      emit->first_instance};
+		BuildGpuInstanceRecord(record, gpu_instances);
+	}
 	if (emit) {
 		ExecutePreparedDraw(buffer, draw, state, *emit, index_source);
 	}
+	m_gpu_instance_record = {};
 	ResetBindings();
 	return emit.has_value();
+}
+
+void RenderExecutor::BuildGpuInstanceRecord(std::span<const uint32_t> record, uint64_t gpu_instances) {
+	{
+		auto&      cache   = m_context.GetBufferCache();
+		const auto offset  = cache.StreamUpload(record.data(), record.size_bytes(), 256);
+		auto&      target  = cache.GetUtilityBuffer(MemoryUsage::Stream);
+		const auto [source, source_offset] = cache.ObtainBuffer(gpu_instances, sizeof(uint32_t), false);
+		EXIT_IF(source == nullptr);
+		auto&      command = m_context.GetCommandScheduler().Current();
+		command.EndRendering();
+		const auto        native = command.Handle();
+		vk::MemoryBarrier before {};
+		before.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
+		before.dstAccessMask = vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite;
+		native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {}, 1,
+		                       &before, 0, nullptr, 0, nullptr);
+		const vk::BufferCopy copy {source_offset, offset + sizeof(uint32_t), sizeof(uint32_t)};
+		native.copyBuffer(source->Handle(), target.Handle(), 1, &copy);
+		vk::MemoryBarrier after {};
+		after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+		after.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead;
+		native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eDrawIndirect, {}, 1,
+		                       &after, 0, nullptr, 0, nullptr);
+		m_gpu_instance_record = {target.Handle(), offset};
+		g_gpu_instance_draws.fetch_add(1, std::memory_order_relaxed);
+	}
 }
 
 bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
@@ -2590,12 +3097,23 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 		m_checked_context_id = m_context_id;
 	}
 
-	const DrawCallInfo draw {false, args.vertex_count, args.instance_count};
-
 	bool  shaders_resolved = false;
 	auto& state = AcquireDrawRenderState(ucfg.GetPrimType() == Prospero::PrimitiveType::kPatch,
 	                                     shaders_resolved, args.indirect.offsets,
 	                                     args.indirect.address != 0);
+	uint32_t instance_count = args.instance_count;
+	uint64_t gpu_instances  = args.gpu_instance_address;
+	if (gpu_instances != 0 && (args.indirect.address != 0 || state.vertex_info[0].stage.module == nullptr ||
+	                           state.vertex_info[0].stage.module->info.stage == ShaderType::Mesh ||
+	                           ucfg.GetPrimType() == Prospero::PrimitiveType::kQuadListLegacy)) {
+		instance_count = *reinterpret_cast<const volatile uint32_t*>(gpu_instances);
+		gpu_instances  = 0;
+		if (instance_count == 0) {
+			ResetBindings();
+			return true;
+		}
+	}
+	const DrawCallInfo draw {false, args.vertex_count, instance_count};
 	state.indirect_offsets = args.indirect.offsets;
 	state.indirect_draw    = args.indirect.address != 0;
 	if (!GetDrawTopology(ucfg, state.topology)) {
@@ -2625,9 +3143,15 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	const auto emit = ResolveDrawEmit(ucfg, state.vertex_info[0], args.offset_source,
 	                                  static_cast<int32_t>(args.first_vertex), args.first_instance,
 	                                  args.indirect);
+	if (emit && gpu_instances != 0) {
+		const std::array<uint32_t, 4> record {args.vertex_count, 0u, static_cast<uint32_t>(emit->vertex_offset),
+		                                      emit->first_instance};
+		BuildGpuInstanceRecord(record, gpu_instances);
+	}
 	if (emit) {
 		ExecutePreparedDraw(buffer, draw, state, *emit, {});
 	}
+	m_gpu_instance_record = {};
 	ResetBindings();
 	return emit.has_value();
 }

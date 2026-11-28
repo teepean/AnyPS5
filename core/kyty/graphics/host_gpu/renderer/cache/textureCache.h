@@ -7,6 +7,7 @@
 #include "common/slotVector.h"
 #include "common/smallVector.h"
 #include "graphics/host_gpu/pageManager.h"
+#include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/regionManager.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/image/blitHelper.h"
@@ -25,6 +26,10 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+namespace Libs::Graphics {
+[[nodiscard]] std::string TakeTextureGcCounts(uint64_t frames);
+}
 
 namespace Libs::Graphics {
 
@@ -108,7 +113,8 @@ public:
 	void ProcessDownloadImages();
 	[[nodiscard]] bool StorageReadbackEnabled() const { return m_readback_storage_images; }
 	[[nodiscard]] bool WriteBackImages();
-	[[nodiscard]] uint64_t WriteBackTick(uint64_t address, uint64_t size);
+	// KYTY_LANES: per lane the newest tick of a pending image write-back over the range
+	[[nodiscard]] LaneTicks WriteBackTicks(uint64_t address, uint64_t size);
 	[[nodiscard]] uint64_t ImageSetEpoch() const { return m_image_set_epoch; }
 	[[nodiscard]] uint64_t ImagesEpoch() const {
 		return Image::StateEpoch() + m_image_set_epoch + m_meta_epoch.load(std::memory_order_relaxed) +

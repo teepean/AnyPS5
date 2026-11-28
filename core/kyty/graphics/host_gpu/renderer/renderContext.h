@@ -57,7 +57,11 @@ public:
 	Common::Mutex&      GetMutex() { return m_mutex; }
 	CommandScheduler&   GetCommandScheduler() { return m_command_scheduler; }
 	PipelineCache&      GetPipelineCache() { return m_pipeline_cache; }
-	DescriptorHeap&     GetDescriptorHeap() { return m_descriptor_heap; }
+	// one descriptor heap per scheduler lane: a pool is reset when its lane's tick is free (KYTY_LANES)
+	DescriptorHeap&     GetDescriptorHeap() {
+		const auto lane = CommandScheduler::CurrentLane();
+		return lane == 0 ? m_descriptor_heap : *m_lane_descriptor_heaps[lane];
+	}
 	ImageHeap&          GetImageHeap() { return m_image_heap; }
 	StrictWatch&        GetStrictWatch() { return m_strict_watch; }
 	SamplerCache&       GetSamplerCache() { return m_sampler_cache; }
@@ -97,6 +101,9 @@ public:
 		return m_page_manager.WatchedSpan(vaddr, size, first, end);
 	}
 	[[nodiscard]] uint64_t FrameNumber() const noexcept { return m_frame_number; }
+	// KYTY_LOG_WINDOW_SECONDS=<s>: the first frame number after <s> seconds (0 until then / when unset); the fault log
+	// and the translated programs' mark log share it, so both cover the same two frames
+	[[nodiscard]] uint64_t LogWindowFrom() noexcept;
 #if defined(ANYPS5_KYTY)
 	[[nodiscard]] uint64_t FlipNumber() const noexcept { return m_flip_number.load(std::memory_order_relaxed); }
 	void NoteFlip() noexcept { m_flip_number.fetch_add(1, std::memory_order_relaxed); }
@@ -141,6 +148,7 @@ private:
 	RenderExecutor            m_render_executor;
 	CommandScheduler          m_command_scheduler;
 	DescriptorHeap            m_descriptor_heap;
+	std::array<std::unique_ptr<DescriptorHeap>, MaxLanes> m_lane_descriptor_heaps;
 	SamplerCache              m_sampler_cache;
 	PageManager               m_page_manager;
 	BufferCache               m_buffer_cache;

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <span>
+#include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 
@@ -38,6 +39,9 @@ struct ImageHeapRequest {
 	uint64_t             count = 0;
 	const ImageResource* root  = nullptr;
 	bool                 table = false;
+	// yotei/debug-markers (KYTY_LAZY_INDIRECT_COUNTS): count covers every entry from first to the table's end; the
+	// view stays limited and keeps first (an unlimited view would start at first % step, another slot origin)
+	bool                 keep_first = false;
 };
 
 struct ImageHeapView {
@@ -53,10 +57,25 @@ struct ImageHeapList {
 	std::span<const DescriptorValue> values;
 };
 
+// yotei/debug-markers (KYTY_AHEAD_IMAGE_HEAP=1): what the last Acquire / AcquireList of a table or list returned on
+// the execute thread, which the resolve thread materializes with (simnJS f474daa3af, reverted upstream in 6e83eb0d66)
+struct ImageHeapPrediction {
+	bool                         acquired   = false;
+	uint64_t                     slots      = 0;
+	uint32_t                     slot_count = 0;
+	std::vector<DescriptorValue> kinds;
+};
+
 class ImageHeapSource {
 public:
 	virtual bool Acquire(const ImageHeapRequest& request, ImageHeapView& view) = 0;
 	virtual bool AcquireList(const ImageHeapList& , ImageHeapView& ) {
+		return false;
+	}
+	virtual bool Predict(const ImageHeapRequest& , ImageHeapPrediction& ) {
+		return false;
+	}
+	virtual bool PredictList(const ImageHeapList& , ImageHeapPrediction& ) {
 		return false;
 	}
 
@@ -118,6 +137,27 @@ void SetSrtWalkerGuestMemory(const SrtWalkerGuestMemory& memory);
 #if defined(ANYPS5_KYTY)
 [[nodiscard]] std::vector<uint64_t>& SrtDeferredLoadsOfThread();
 [[nodiscard]] std::vector<uint64_t>& SrtAroundLoadsOfThread();
+
+// yotei/debug-markers (KYTY_AHEAD_HEAP_WALK=1, libprosperopkg-80): an SRT walk the resolve thread made ahead for a program
+// the execute thread still materializes itself (image-heap programs: the heap is the execute thread's). The walk is part 1
+// of MaterializeResources; its loads went into the operation's read log. Once the execute thread revalidated that log it
+// publishes the operation's walks, and MaterializeResources takes a matching one (same plan, user data, shader base and
+// indirect arguments) instead of walking again.
+struct PrewalkedSrt {
+	const ResourcePlan*                        plan                  = nullptr;
+	uint64_t                                   shader_base           = 0;
+	uint64_t                                   indirect_args_address = 0;
+	std::vector<uint32_t>                      user_data;
+	std::vector<uint64_t>                      scratch;
+	std::vector<uint32_t>                      flat;
+	std::vector<std::pair<uint64_t, uint64_t>> reads;
+};
+// the walks the current operation may take on this thread (an empty span: none)
+void SetPrewalkedSrts(std::span<const PrewalkedSrt> walks) noexcept;
+// part 1 of MaterializeResources alone, its outputs copied into `out` (runs on the resolve thread)
+[[nodiscard]] bool WalkSrtAhead(const ResourcePlan& plan, const SrtRuntime& runtime, PrewalkedSrt& out);
+// walks taken by MaterializeResources since the last call
+[[nodiscard]] uint64_t TakePrewalksTaken() noexcept;
 #endif
 uint32_t SrtWalkerLoadLength(uint64_t rip);
 uint32_t SrtWalkerAheadLoadLength(uint64_t rip, uint64_t address);

@@ -266,9 +266,19 @@ uint64_t GraphicContext::GetTotalMemoryBudget() const {
 	return std::max(local, available > system_reserve ? available - system_reserve : uint64_t {0});
 }
 
-bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanImage& image) {
+bool GraphicContext::CreateImage(const vk::ImageCreateInfo& requested_info, VulkanImage& image) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(allocator == nullptr || image.image != nullptr || image.allocation != nullptr);
+
+	// KYTY_LANES: with compute queues, images are shared concurrently by the graphics and compute families (no
+	// ownership transfers between lanes)
+	vk::ImageCreateInfo image_info = requested_info;
+	const auto          sharing    = SharingFamilies();
+	if (compute_family != static_cast<uint32_t>(-1) && image_info.sharingMode == vk::SharingMode::eExclusive) {
+		image_info.sharingMode           = vk::SharingMode::eConcurrent;
+		image_info.queueFamilyIndexCount = sharing.count;
+		image_info.pQueueFamilyIndices   = sharing.families.data();
+	}
 
 	VmaAllocationCreateInfo alloc_info {};
 	alloc_info.flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;

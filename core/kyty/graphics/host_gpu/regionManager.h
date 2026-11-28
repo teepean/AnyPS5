@@ -1,15 +1,18 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_REGIONMANAGER_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_REGIONMANAGER_H_
 
+#include <cstdlib>
 #include "common/assert.h"
 #include "common/threads.h"
 #include "common/threadSafety.h"
+#include "graphics/host_gpu/commandBlocks.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -454,6 +457,17 @@ public:
 				mask |= RegionBits(m_cpu_dirty, start, end);
 			}
 		}
+		// KYTY_BDA_SKIP_COMMANDS=1 (experiment): device-address passes leave command-block pages CPU-dirty and unprotected
+		if (t_skip_blocks != nullptr && !mask.None()) {
+			for (const auto [first, last]: RegionBits(mask)) {
+				for (auto page = first; page < last; page++) {
+					if (t_skip_blocks->Contains(m_cpu_addr + page * TRACKER_PAGE_SIZE)) {
+						mask.Unset(page);
+						s_busy_stats[8].fetch_add(1, std::memory_order_relaxed);
+					}
+				}
+			}
+		}
 		if (mask.None()) {
 			return false;
 		}
@@ -463,19 +477,60 @@ public:
 		}
 		auto&      busy = *m_busy;
 		RegionBits clean;
-		bool       kept = false;
+		RegionBits skipped;
+		bool       kept   = false;
+		uint64_t   now_ns = 0;
+		// yotei/debug-markers KYTY_KEEP_BUSY_BLOCKS=1: a page opened with its 64 KiB write block by a fault on another
+		// page counts as faulted once per sync, so whole blocks the CPU rewrites every frame stay writable too
+		static const bool blocks = [] {
+			const char* value = std::getenv("KYTY_KEEP_BUSY_BLOCKS");
+			return value != nullptr && value[0] == '1';
+		}();
 		for (const auto [first, last]: mask) {
 			for (auto page = first; page < last; page++) {
-				if (busy.faulted.Get(page)) {
-					busy.faulted.UnsetAtomic(page);
+				const bool faulted = busy.faulted.Get(page);
+				if (faulted || (blocks && m_any_block_opened && busy.seen[page] != sync && m_block_opened.Get(page))) {
+					if (faulted) busy.faulted.UnsetAtomic(page);
 					const bool soon   = busy.seen[page] != 0 && sync - busy.seen[page] <= MaxGap;
 					busy.writes[page] = soon ? static_cast<uint8_t>(std::min(busy.writes[page] + 1, 255)) : 1;
 				}
 				busy.seen[page] = sync;
+				s_busy_stats[0].fetch_add(1, std::memory_order_relaxed);
 				if (busy.writes[page] >= MinWrites && sync - busy.cleaned[page] < RevalidatePeriod &&
-				    !m_gpu_written.Get(page)) {
+				    !m_gpu_written.Get(page) &&
+				    (t_keep_only == nullptr || t_keep_only->Contains(m_cpu_addr + page * TRACKER_PAGE_SIZE))) {
 					kept = true;
+					s_busy_stats[1].fetch_add(1, std::memory_order_relaxed);
+					// KYTY_KEEP_BUSY_ONCE=1: a kept page is copied once per upload generation (one guest submission
+					// without a wait or sync in between, no buffer created): the bytes the generation's operations
+					// read cannot change after their submission, so a second copy in it is the same data
+					if (s_upload_gen != 0) {
+						if (!faulted && busy.uploaded_gen[page] == s_upload_gen) {
+							skipped.Set(page);
+						} else {
+							busy.uploaded_gen[page] = s_upload_gen;
+						}
+					}
 				} else {
+					// KYTY_KEEP_FRONTIER_US=N: in a device-address pass, a command-block page the guest write-faulted
+					// less than N us ago stays CPU-dirty and writable (it is still uploaded now and by the next pass),
+					// so the guest's next append to its write frontier does not fault again
+					if (s_frontier_ns != 0 && t_frontier_blocks != nullptr && !m_gpu_written.Get(page) &&
+					    (s_frontier_all || t_frontier_blocks->Contains(m_cpu_addr + page * TRACKER_PAGE_SIZE))) {
+						const auto at = busy.fault_ns[page].load(std::memory_order_relaxed);
+						if (at != 0) {
+							if (now_ns == 0) now_ns = FrontierNow();
+							if (now_ns - at < s_frontier_ns) {
+								kept = true;
+								s_busy_stats[9].fetch_add(1, std::memory_order_relaxed);
+								continue;
+							}
+							s_busy_stats[10].fetch_add(1, std::memory_order_relaxed);
+						}
+					}
+					// why not kept: 2 too few faulting syncs in a row, 3 revalidation due, 4 GPU-written page
+					s_busy_stats[busy.writes[page] < MinWrites ? 2 : !(sync - busy.cleaned[page] < RevalidatePeriod) ? 3 : 4]
+					    .fetch_add(1, std::memory_order_relaxed);
 					busy.writes[page]  = std::min(busy.writes[page], static_cast<uint8_t>(MinWrites - 1));
 					busy.cleaned[page] = sync;
 					clean.Set(page);
@@ -488,6 +543,10 @@ public:
 		UpdateProtection<true, false>(clean, deferred);
 		if (kept) {
 			m_kept_sync.store(sync, std::memory_order_relaxed);
+		}
+		if (!skipped.None()) {
+			s_busy_stats[7].fetch_add(CountPages(skipped), std::memory_order_relaxed);
+			mask &= ~skipped;
 		}
 		for (size_t index = 0; index < ranges.size(); index++) {
 			const auto [start, end] = GetPageRange(ranges[index].first, ranges[index].second);
@@ -502,6 +561,9 @@ public:
 	void NoteGuestWriteFault(uint64_t offset) noexcept {
 		if (auto* busy = m_busy_published.load(std::memory_order_acquire); busy != nullptr) {
 			busy->faulted.SetAtomic(static_cast<size_t>(offset / TRACKER_PAGE_SIZE));
+			if (s_frontier_ns != 0) {
+				busy->fault_ns[static_cast<size_t>(offset / TRACKER_PAGE_SIZE)].store(FrontierNow(), std::memory_order_relaxed);
+			}
 		}
 	}
 
@@ -711,6 +773,9 @@ private:
 		std::array<uint32_t, TRACKER_REGION_PAGES> cleaned {};
 		std::array<uint8_t, TRACKER_REGION_PAGES>  writes {};
 		RegionBits                                 faulted;
+		std::array<uint64_t, TRACKER_REGION_PAGES> uploaded_gen {};
+		// KYTY_KEEP_FRONTIER_US: steady-clock ns of the page's last guest write fault
+		std::array<std::atomic<uint64_t>, TRACKER_REGION_PAGES> fault_ns {};
 	};
 	RegionBits                 m_gpu_written KYTY_GUARDED_BY(lock);
 	RegionBits                 m_gpu_noted KYTY_GUARDED_BY(lock);
@@ -727,6 +792,33 @@ private:
 	inline static std::atomic<uint64_t> s_cpu_dirty_epoch {0};
 	inline static std::atomic<uint64_t> s_gpu_clean_epoch {0};
 	inline static std::atomic<uint64_t> s_opened_upload_bytes {0};
+
+public:
+	// yotei/debug-markers keep-busy counters (pages): 0 considered, 1 kept writable, 2-4 cleaned (see above);
+	// 5 upload passes with a sync number, 6 without, 7 kept pages not copied again in their upload generation
+	// 9 command pages kept writable by the write frontier (KYTY_KEEP_FRONTIER_US), 10 frontier pages aged out
+	inline static std::array<std::atomic<uint64_t>, 11> s_busy_stats {};
+	static uint64_t FrontierNow() noexcept {
+		return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                                 std::chrono::steady_clock::now().time_since_epoch())
+		                                 .count());
+	}
+	inline static const uint64_t s_frontier_ns = [] {
+		const char* value = std::getenv("KYTY_KEEP_FRONTIER_US");
+		return value != nullptr ? std::strtoull(value, nullptr, 10) * 1000ull : 0ull;
+	}();
+	// KYTY_KEEP_FRONTIER_ALL=1: the frontier rule covers every page of a device-address pass, not only command blocks
+	inline static const bool s_frontier_all = [] {
+		const char* value = std::getenv("KYTY_KEEP_FRONTIER_ALL");
+		return value != nullptr && value[0] == '1';
+	}();
+	// set by the device-address sync passes (BufferCache::SynchronizeBuffersInSet / InRanges)
+	inline static thread_local const CommandBlocks* t_frontier_blocks = nullptr;
+	// KYTY_KEEP_BUSY_ONCE=1: the current upload generation (execute thread), 0 = off
+	inline static uint64_t s_upload_gen = 0;
+	// KYTY_KEEP_BUSY_COMMANDS=1: frame-numbered keep-busy passes keep only pages inside command blocks writable
+	inline static thread_local const CommandBlocks* t_keep_only = nullptr;
+	inline static thread_local const CommandBlocks* t_skip_blocks = nullptr;
 };
 
 }

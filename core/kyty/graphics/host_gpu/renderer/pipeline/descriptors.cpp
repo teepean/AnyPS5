@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/laneRouting.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 
 #include "common/alignment.h"
@@ -2140,6 +2141,13 @@ void RenderExecutor::FlushDeferredDispatchBarrier() {
 	                    vk::PipelineStageFlagBits::eComputeShader);
 }
 
+void RenderExecutor::EndDeferredShaderWrites() {
+	if (m_shader_write_deferred) {
+		m_shader_write_deferred = false;
+		m_context.GetCommandScheduler().EndRendering();
+	}
+}
+
 void RenderExecutor::BeginGuestOperation(uint32_t queue, bool dispatch, bool draw,
                                          bool guest_sync) {
 	if (!draw || guest_sync || queue != m_guest_queue) {
@@ -2147,17 +2155,64 @@ void RenderExecutor::BeginGuestOperation(uint32_t queue, bool dispatch, bool dra
 			native_rt->NoteGuestOperation();
 		}
 	}
+	m_barrier_stats.ops++;
+	if (queue != m_guest_queue) {
+		m_barrier_stats.queue_switches++;
+	}
 	m_guest_queue = queue;
 	m_context.GetOcclusionQueries().DropReadTargets();
 	if (m_shader_write_deferred && (!draw || guest_sync || queue != m_shader_write_queue)) {
 		m_shader_write_deferred = false;
 		m_context.GetCommandScheduler().EndRendering();
 	}
-	if (m_deferred_barrier && dispatch && !guest_sync && queue == m_deferred_barrier_queue) {
+	// Ceiling-test switches (yotei/debug-markers): PS5 orders separate queues only through explicit sync, so
+	// KYTY_CHAIN_ACROSS_QUEUES=1 keeps the dispatch chain across guest queue switches when there is no guest sync,
+	// KYTY_CHAIN_INTO_DRAWS=1 also leaves the deferred barrier pending over draws without guest sync.
+	static const bool chain_across_queues = [] {
+		const char* value = std::getenv("KYTY_CHAIN_ACROSS_QUEUES");
+		return value != nullptr && value[0] == '1';
+	}();
+	static const bool chain_into_draws = [] {
+		const char* value = std::getenv("KYTY_CHAIN_INTO_DRAWS");
+		return value != nullptr && value[0] == '1';
+	}();
+	if (m_deferred_barrier && dispatch && !guest_sync &&
+	    (queue == m_deferred_barrier_queue || chain_across_queues)) {
+		if (queue != m_deferred_barrier_queue) {
+			m_barrier_stats.chained_across++;
+		}
 		m_dispatch_chained = true;
+		NoteBarrierStats();
 		return;
 	}
+	if (m_deferred_barrier && draw && !guest_sync && chain_into_draws) {
+		m_barrier_stats.draws_unflushed++;
+		NoteBarrierStats();
+		return;
+	}
+	// KYTY_CHAIN_OVER_CALLBACKS=1: callback operations (labels, DMA, writes) without guest sync leave it pending too.
+	static const bool chain_over_callbacks = [] {
+		const char* value = std::getenv("KYTY_CHAIN_OVER_CALLBACKS");
+		return value != nullptr && value[0] == '1';
+	}();
+	if (m_deferred_barrier && !dispatch && !draw && !guest_sync && chain_over_callbacks) {
+		m_barrier_stats.callbacks_unflushed++;
+		NoteBarrierStats();
+		return;
+	}
+	if (m_deferred_barrier) {
+		if (guest_sync) {
+			m_barrier_stats.flush_sync++;
+		} else if (draw) {
+			m_barrier_stats.flush_draw++;
+		} else if (dispatch) {
+			m_barrier_stats.flush_queue++;
+		} else {
+			m_barrier_stats.flush_other++;
+		}
+	}
 	FlushDeferredDispatchBarrier();
+	NoteBarrierStats();
 }
 
 void RenderExecutor::BindImage(ImageId id, bool storage) {
@@ -2171,6 +2226,9 @@ void RenderExecutor::BindImage(ImageId id, bool storage) {
 	image.binding.is_bound = true;
 	image.binding.shader_write |= storage;
 	m_bound_images.push_back(id);
+	if (CommandScheduler::CurrentLane() != 0) {
+		LaneRouting::NoteUntracked(storage ? LaneRouting::Untracked::StorageImage : LaneRouting::Untracked::Image);
+	}
 }
 
 void RenderExecutor::BindRenderTarget(ImageId id) {

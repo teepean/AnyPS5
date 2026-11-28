@@ -46,7 +46,7 @@ FaultManager::Reader::Reader(GraphicContext& graphics, CommandScheduler& schedul
 FaultManager::FaultManager(GraphicContext& graphics, CommandScheduler& scheduler,
                            BufferCache& buffer_cache)
     : m_graphics(graphics), m_scheduler(scheduler), m_buffer_cache(buffer_cache),
-      m_fault_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags,
+      m_fault_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress,
                      BufferCache::FAULT_BUFFER_SIZE),
       m_faults(graphics, scheduler, MaxPageFaults), m_writes(graphics, scheduler, MaxPageWrites),
       m_uses(graphics, scheduler, MaxPageUses),
@@ -196,8 +196,9 @@ void FaultManager::ProcessUseBuffer(PagesHandler&& handler) {
 }
 
 void FaultManager::Process(Reader& reader, uint64_t bitmap_offset, PagesHandler&& handler) {
-	if (const auto wait_tick = reader.ticks[reader.current]; wait_tick != 0) {
-		m_scheduler.Wait(wait_tick);
+	if (const auto& wait_ticks = reader.ticks[reader.current];
+	    std::ranges::any_of(wait_ticks.ticks, [](uint64_t tick) { return tick != 0; })) {
+		m_scheduler.Wait(wait_ticks);
 		m_scheduler.PopPendingOperations();
 	}
 
@@ -265,15 +266,16 @@ void FaultManager::Process(Reader& reader, uint64_t bitmap_offset, PagesHandler&
 		if (!pages.empty()) {
 			handler(pages);
 		}
-		reader.ticks[area] = 0;
+		reader.ticks[area] = {};
 	};
-	if (&reader == &m_writes) {
+	if (&reader == &m_writes && m_scheduler.LaneCount() == 1) {
 		m_scheduler.DeferOperation(std::move(scan));
 	} else {
+		// KYTY_LANES: after every lane's shaders that may have written the area
 		m_scheduler.DeferHostOperation(std::move(scan));
 	}
 
-	reader.ticks[reader.current++] = m_scheduler.CurrentTick();
+	reader.ticks[reader.current++] = m_scheduler.RecordedTicks();
 	reader.current %= MaxPendingFaults;
 }
 

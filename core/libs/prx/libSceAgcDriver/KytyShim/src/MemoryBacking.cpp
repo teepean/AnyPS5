@@ -330,7 +330,46 @@ struct HostWriteHold {
 	bool overridden = false;
 };
 
-std::mutex g_host_write_holds_mutex;
+// sr64-9f KYTY_HOST_WRITE_SPIN=1: the host-write holds lock spins instead of sleeping. Every guest copy-out takes it
+// twice (HoldHostWrite / ReleaseHostWrite, many per frame from the game's command building), and every write-protecting
+// ProtectGuestHostMemory holds it across its mprotect calls (execute, host-copy thread, faults): with std::mutex the
+// copy-outs sleep in futex waits behind those mprotects and pay futex wakes on unlock.
+class HostWriteHoldsMutex {
+public:
+	void lock() {
+		if (!Spin()) {
+			m_mutex.lock();
+			return;
+		}
+		for (;;) {
+			if (!m_flag.exchange(true, std::memory_order_acquire)) return;
+			while (m_flag.load(std::memory_order_relaxed)) {
+#if defined(__x86_64__) || defined(_M_X64)
+				__builtin_ia32_pause();
+#endif
+			}
+		}
+	}
+	void unlock() {
+		if (!Spin()) {
+			m_mutex.unlock();
+			return;
+		}
+		m_flag.store(false, std::memory_order_release);
+	}
+
+private:
+	static bool Spin() {
+		static const bool on = [] {
+			const char* value = std::getenv("KYTY_HOST_WRITE_SPIN");
+			return value != nullptr && value[0] == '1';
+		}();
+		return on;
+	}
+	std::atomic<bool> m_flag {false};
+	std::mutex        m_mutex;
+};
+HostWriteHoldsMutex g_host_write_holds_mutex;
 std::vector<HostWriteHold> g_host_write_holds;
 
 enum class PageKeep : uint8_t { Writable, Untouched };
@@ -739,12 +778,44 @@ bool ViewEnabled() {
 }
 
 #ifndef _WIN32
+// sr64-9f KYTY_HOST_WRITE_FAST=1: a host write into guest pages the shim's page table does not map (the game's stack,
+// host-only memory) needs no hold: ProtectGuestHostMemory only ever protects mapped pages. Such holds skip the lock; the
+// thread remembers which of its (nested, LIFO) holds were recorded, so a page mapped or unmapped in between cannot leave
+// a stale hold behind or make a release look for one that was never taken.
+bool FastHostWrites() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_HOST_WRITE_FAST");
+		return value != nullptr && value[0] == '1';
+	}();
+	return on;
+}
+bool HoldMatters(std::uintptr_t address, std::size_t bytes) {
+	if (bytes == 0) return true;
+	const auto& pages = Pages();
+	for (auto page = address >> PageBits; page <= (address + bytes - 1u) >> PageBits; ++page) {
+		if (pages.Load(page) != 0) return true;
+	}
+	return false;
+}
+thread_local std::array<bool, 16> t_hold_recorded {};
+thread_local std::size_t          t_hold_depth = 0;
+
 void HoldHostWrite(std::uintptr_t address, std::size_t bytes) {
+	if (FastHostWrites()) {
+		const bool record = HoldMatters(address, bytes) || t_hold_depth >= t_hold_recorded.size();
+		if (t_hold_depth < t_hold_recorded.size()) t_hold_recorded[t_hold_depth] = record;
+		t_hold_depth++;
+		if (!record) return;
+	}
 	GuestDeliveryLock lock(g_host_write_holds_mutex);
 	g_host_write_holds.push_back({HostPages(address, bytes)});
 }
 
 bool ReleaseHostWrite(std::uintptr_t address, std::size_t bytes) {
+	if (FastHostWrites() && t_hold_depth != 0) {
+		t_hold_depth--;
+		if (t_hold_depth < t_hold_recorded.size() && !t_hold_recorded[t_hold_depth]) return false;
+	}
 	const auto pages = HostPages(address, bytes);
 	GuestDeliveryLock lock(g_host_write_holds_mutex);
 	const auto hold = std::find_if(g_host_write_holds.begin(), g_host_write_holds.end(), [&pages](const auto& held) { return held.pages.first == pages.first && held.pages.end == pages.end; });
@@ -1032,7 +1103,7 @@ bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size, Common::VirtualMemory
 #if defined(__linux__)
 	GuestThreadStackMappings_nid_no_patch(first, end, &KeepThreadStack, &kept);
 #endif
-	std::optional<GuestDeliveryLock<std::mutex>> holds;
+	std::optional<GuestDeliveryLock<HostWriteHoldsMutex>> holds;
 	if (!writable) {
 		holds.emplace(g_host_write_holds_mutex);
 		for (auto& hold : g_host_write_holds) {
