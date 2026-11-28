@@ -2348,6 +2348,7 @@ void NoteDrainKept(bool known) {
 
 void CommandProcessor::Execute(GpuOperation& operation) {
 	EXIT_IF(operation.processor != this);
+	if (BufferCache::AheadClassifyOn()) m_renderer.GetBufferCache().ClassifyAheadRefusals();
 	struct TimelineRecord {
 		CommandProcessor& cp;
 		GpuOperation&     operation;

@@ -106,6 +106,12 @@ public:
 	[[nodiscard]] static bool KeepBusyOnce() noexcept;
 	static void               NewUploadGeneration() noexcept;
 	static void               NoteOperationGeneration(uint64_t submit_id, bool sync) noexcept;
+	// sr64-9f KYTY_AHEAD_REFUSE_CLASSIFY=1: refused ahead-walk loads (resolve thread) classified against the GPU mirror
+	// on the execution thread: could the mirror have served them (copy complete at refusal), copy in flight, line
+	// written and not mirrored again, or no mirror line; [kyty-ahead-refusals] every 10 s
+	[[nodiscard]] static bool AheadClassifyOn() noexcept;
+	static void               NoteAheadRefusal(uint64_t address);
+	void                      ClassifyAheadRefusals();
 	[[nodiscard]] uint64_t    InPlaceGpuWriteBytesTick(uint64_t vaddr, uint64_t size) const;
 	[[nodiscard]] bool        DeferredLabelPending(uint64_t vaddr, uint64_t size) const;
 	void                      NoteInPlaceGpuWrite(uint64_t vaddr, uint64_t size);

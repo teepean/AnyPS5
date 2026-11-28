@@ -23,6 +23,8 @@
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 
+void (*g_ahead_refusal_hook)(uint64_t address) = nullptr;
+
 SrtRuntime SrtReadCapture::ObservedRuntime() {
 	auto runtime = m_source;
 	runtime.userdata = this;
@@ -223,6 +225,8 @@ uint64_t                                    g_refuse_total = 0;
 uint64_t                                    g_refuse_walks = 0;
 std::chrono::steady_clock::time_point       g_refuse_last  = std::chrono::steady_clock::now();
 void NoteWalk(const ResourcePlan& plan, bool refused) {
+	if (refused && g_ahead_refusal_hook != nullptr && t_fault_address != 0) g_ahead_refusal_hook(t_fault_address);
+	if (!RefuseSitesOn()) return;
 	std::lock_guard lock(g_refuse_mutex);
 	g_refuse_walks++;
 	if (refused) {
@@ -1959,7 +1963,7 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
 	t_walker_around = t_walker_ahead && runtime.note_around_loads;
 	t_fault_kind    = 0;
 	t_fault_address = 0;
-	const bool note_walk = t_walker_ahead && RefuseSitesOn();
+	const bool note_walk = t_walker_ahead && (RefuseSitesOn() || g_ahead_refusal_hook != nullptr);
 #endif
 	++t_walk;
 	const auto* end = plan.srt_code->getCode<Walker>()(runtime.user_data.data(), flat.data(),

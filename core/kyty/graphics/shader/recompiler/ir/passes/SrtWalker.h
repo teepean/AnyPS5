@@ -161,6 +161,9 @@ void SetPrewalkedSrts(std::span<const PrewalkedSrt> walks) noexcept;
 #endif
 uint32_t SrtWalkerLoadLength(uint64_t rip);
 uint32_t SrtWalkerAheadLoadLength(uint64_t rip, uint64_t address);
+// sr64-9f KYTY_AHEAD_REFUSE_CLASSIFY=1: called (resolve thread) with the first refused guest address of each refused
+// ahead walk; set by the buffer cache, which classifies the address against its GPU mirror on the execution thread
+extern void (*g_ahead_refusal_hook)(uint64_t address);
 
 template <size_t Size>
 std::optional<std::array<uint64_t, Size>> AffineIndex(

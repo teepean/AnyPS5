@@ -33,6 +33,7 @@
 #include <memory>
 #include <string>
 #include <unordered_set>
+#include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include <utility>
 #include <vector>
 
@@ -4524,6 +4525,91 @@ void BufferCache::CollectSpanBuffers(uint64_t span, uint64_t bytes, std::vector<
 			ranges.emplace_back(start, finish - start);
 		}
 	}
+}
+
+namespace {
+struct MirrorRefusalNote {
+	uint64_t line;
+	uint64_t known;   // lane 0's completed GPU tick when the walk refused the load
+	uint64_t ns;
+};
+std::mutex                g_ahead_refusal_mutex;
+std::vector<MirrorRefusalNote> g_ahead_refusals;
+std::atomic<bool>         g_ahead_refusals_pending {false};
+BufferCache*              g_ahead_classify_cache = nullptr;
+// 0 mirror could serve it (copy complete at refusal), 1 copy in flight, 2 written since and not mirrored again,
+// 3 no mirror line, 4 dropped (queue over its cap)
+std::array<uint64_t, 5>         g_ahead_classes {};
+std::unordered_set<uint64_t>    g_ahead_lines;
+uint64_t                        g_ahead_delay_ns = 0, g_ahead_classified = 0;
+std::chrono::steady_clock::time_point g_ahead_last = std::chrono::steady_clock::now();
+}
+
+bool BufferCache::AheadClassifyOn() noexcept {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_AHEAD_REFUSE_CLASSIFY");
+		return value != nullptr && value[0] == '1';
+	}();
+	return on;
+}
+
+void BufferCache::NoteAheadRefusal(uint64_t address) {
+	auto* cache = g_ahead_classify_cache;
+	if (cache == nullptr) return;
+	const MirrorRefusalNote refusal {.line  = Common::AlignDown(address, MirrorLineSize),
+	                            .known = cache->m_scheduler.GetMasterSemaphore().KnownGpuTick(0),
+	                            .ns    = static_cast<uint64_t>(SteadyNs())};
+	std::lock_guard lock(g_ahead_refusal_mutex);
+	if (g_ahead_refusals.size() >= 65536) {
+		g_ahead_classes[4]++;
+		return;
+	}
+	g_ahead_refusals.push_back(refusal);
+	g_ahead_refusals_pending.store(true, std::memory_order_release);
+}
+
+void BufferCache::ClassifyAheadRefusals() {
+	if (g_ahead_classify_cache == nullptr) {
+		g_ahead_classify_cache                       = this;
+		ShaderRecompiler::IR::g_ahead_refusal_hook = &BufferCache::NoteAheadRefusal;
+	}
+	if (!g_ahead_refusals_pending.load(std::memory_order_acquire)) return;
+	static thread_local std::vector<MirrorRefusalNote> taken;
+	{
+		std::lock_guard lock(g_ahead_refusal_mutex);
+		taken.swap(g_ahead_refusals);
+		g_ahead_refusals_pending.store(false, std::memory_order_relaxed);
+	}
+	const auto now = static_cast<uint64_t>(SteadyNs());
+	for (const auto& refusal: taken) {
+		const auto it = m_mirror_lines.find(refusal.line);
+		size_t     cls = 3;
+		if (it != m_mirror_lines.end()) {
+			const auto tick = it->second.tick;
+			cls = tick == 0 ? 2 : (TickLane(tick) == 0 && tick <= refusal.known) ? 0 : 1;
+		}
+		g_ahead_classes[cls]++;
+		g_ahead_lines.insert(refusal.line);
+		g_ahead_delay_ns += now - refusal.ns;
+		g_ahead_classified++;
+	}
+	taken.clear();
+	const auto wall = std::chrono::steady_clock::now();
+	if (wall - g_ahead_last < std::chrono::seconds(10)) return;
+	const double seconds = std::chrono::duration<double>(wall - g_ahead_last).count();
+	g_ahead_last         = wall;
+	::Log::WriteToConsoleAndLog(fmt::format(
+	    "[kyty-ahead-refusals] last {:.0f} s: {} refused ahead walks classified against the GPU mirror on execute ({:.0f} us "
+	    "after the refusal on average), {} distinct 64-byte lines: mirror could have served it {}, mirror copy in flight {}, "
+	    "written since and not mirrored again {}, no mirror line {}; dropped {}\n",
+	    seconds, g_ahead_classified,
+	    g_ahead_classified != 0 ? static_cast<double>(g_ahead_delay_ns) / 1e3 / static_cast<double>(g_ahead_classified) : 0.0,
+	    g_ahead_lines.size(), g_ahead_classes[0], g_ahead_classes[1], g_ahead_classes[2], g_ahead_classes[3],
+	    g_ahead_classes[4]));
+	g_ahead_classes    = {};
+	g_ahead_lines.clear();
+	g_ahead_delay_ns   = 0;
+	g_ahead_classified = 0;
 }
 
 }
