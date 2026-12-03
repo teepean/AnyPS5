@@ -226,6 +226,16 @@ private:
 	Common::SpscQueue<ChunkPtr> m_recycled;
 };
 
+// sr64-9f: Kyty-internal work noted in the master semaphore's work ring for the GPU-hang report (commandScheduler.cpp,
+// SR64-work/e5/plog/internalwork.py): transfers of 16 MiB / 4M texels or more, dispatches of 4096 groups or more
+void Sr9fNoteInternalWork(uint64_t tag) noexcept;
+inline constexpr uint64_t Sr9fBigBytes  = 16ull << 20u;
+inline constexpr uint64_t Sr9fBigTexels = 4ull << 20u;
+inline constexpr uint64_t Sr9fBigGroups = 4096;
+[[nodiscard]] inline uint64_t Sr9fTransferTag(uint64_t kind, uint64_t amount) noexcept {
+	return (uint64_t {0x1a} << 56u) | ((kind & 0xfu) << 48u) | (amount < (uint64_t {1} << 48u) ? amount : (uint64_t {1} << 48u) - 1);
+}
+
 class CommandRecorder {
 public:
 	CommandRecorder() = default;
@@ -366,9 +376,20 @@ public:
 		}
 		m_stream->Record([](vk::CommandBuffer c) { c.endDebugUtilsLabelEXT(); });
 	}
+	// sr64-9f KYTY_GPU_OP_TIMES: a timestamp query (graphicsRun.cpp)
+	void writeTimestamp(vk::PipelineStageFlagBits stage, vk::QueryPool pool, uint32_t query) const {
+		if (m_stream == nullptr) {
+			m_direct.writeTimestamp(stage, pool, query);
+			return;
+		}
+		m_stream->Record([=](vk::CommandBuffer c) { c.writeTimestamp(stage, pool, query); });
+	}
 
 	void dispatch(uint32_t x, uint32_t y, uint32_t z) const {
 		CmdCounter(8);
+		if (const uint64_t groups = uint64_t {x} * y * z; groups >= Sr9fBigGroups) {
+			Sr9fNoteInternalWork((uint64_t {0x0d} << 56u) | (groups < (uint64_t {1} << 48u) ? groups : (uint64_t {1} << 48u) - 1));
+		}
 		if (m_stream == nullptr) {
 			m_direct.dispatch(x, y, z);
 			return;
@@ -417,7 +438,15 @@ public:
 		m_stream->Record(
 		    [=](vk::CommandBuffer c) { c.dispatchBase(base_x, base_y, base_z, x, y, z); });
 	}
-	void dispatchIndirect(vk::Buffer buffer, vk::DeviceSize offset) const {
+	void dispatchIndirect(vk::Buffer buffer, vk::DeviceSize offset,
+	                      std::source_location site = std::source_location::current()) const {
+		{   // sr64-9f astags.py: indirect dispatches in the hang report's work ring (0x0e, caller line, file hash)
+			uint64_t h = 1469598103934665603ull;
+			for (const char* p = site.file_name(); *p != '\0'; p++) {
+				h = (h ^ static_cast<uint8_t>(*p)) * 1099511628211ull;
+			}
+			Sr9fNoteInternalWork((uint64_t {0x0e} << 56u) | ((h & 0xffffu) << 32u) | site.line());
+		}
 		CmdCounter(13);
 		if (m_stream == nullptr) {
 			m_direct.dispatchIndirect(buffer, offset);
@@ -584,6 +613,9 @@ public:
 	void fillBuffer(vk::Buffer buffer, vk::DeviceSize offset, vk::DeviceSize size,
 	                uint32_t value) const {
 		CmdCounter(26);
+		if (size >= Sr9fBigBytes && size != VK_WHOLE_SIZE) {
+			Sr9fNoteInternalWork(Sr9fTransferTag(2, size));   // sr64-9f
+		}
 		if (m_stream == nullptr) {
 			m_direct.fillBuffer(buffer, offset, size, value);
 			return;

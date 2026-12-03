@@ -607,6 +607,7 @@ KYTY_CP_OP_PARSER(CpOpBranch) {
 	EXIT_NOT_IMPLEMENTED(function > 6);
 	EXIT_NOT_IMPLEMENTED(then_buffer == nullptr || then_num_dw == 0);
 
+	cp.NoteDecisionKind("branch");   // teemu decisionreadback.py
 	if (TestWaitRegMemValue(cp.ReadDecisionValue<uint64_t>(compare_addr), reference, mask,
 	                        function)) {
 		cp.PrepareCommandFetch({then_buffer, then_num_dw});

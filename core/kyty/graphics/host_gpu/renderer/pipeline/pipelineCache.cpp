@@ -2278,7 +2278,9 @@ PipelineCache::~PipelineCache() {
 #if defined(ANYPS5_KYTY)
 	m_libraries.reset();
 #endif
-	m_graphics.device.destroyPipelineCache(m_driver_cache, nullptr);
+	if (!TwoStageDropPersistentCache()) {   // sr64-9f twostagepersist.py
+		m_graphics.device.destroyPipelineCache(m_driver_cache, nullptr);
+	}
 }
 
 bool PipelineCache::InitializeDriverCache() {
@@ -2360,6 +2362,7 @@ bool PipelineCache::InitializeDriverCache() {
 	} else {
 		PipelineCacheLog("Vulkan pipeline cache: initialized empty");
 	}
+	TwoStageSetPersistentCache(m_driver_cache);   // sr64-9f twostagepersist.py
 	if (m_driver_cache_path.empty()) {
 		return false;
 	}
@@ -2395,6 +2398,9 @@ void PipelineCache::NoteCreatedPipeline(std::chrono::steady_clock::time_point st
 }
 
 void PipelineCache::PostDueDriverCache() {
+	if (TwoStageTakePersistDirty()) {   // sr64-9f twostagepersist.py: a background full pipeline was added
+		m_driver_cache_dirty = true;
+	}
 	if (!m_driver_cache_dirty) {
 		return;
 	}
@@ -2413,6 +2419,7 @@ void PipelineCache::Save() {
 	{
 		std::lock_guard lock(m_driver_cache_mutex);
 		dirty = std::exchange(m_driver_cache_dirty, false);
+		dirty = TwoStageTakePersistDirty() || dirty;   // sr64-9f twostagepersist.py
 	}
 	if (dirty) {
 		WriteDriverCache();
@@ -4862,6 +4869,7 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 
 	const ShaderModule* const stages[] = {&module};
 	if (const auto found = m_compute_pipelines.find(module.id); found != m_compute_pipelines.end()) {
+		TwoStageSwap(found->second, module.info.shader_hash);   // sr64-9f twostage.py
 		if (!found->second.use_noted) {
 			NoteUse(found->second, stages);
 		}

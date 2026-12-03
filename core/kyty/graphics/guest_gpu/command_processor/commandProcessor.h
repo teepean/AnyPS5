@@ -141,6 +141,7 @@ public:
 	Psr::Shader ComputePsrShader(uint64_t data_addr);
 	void ReadDecisionMemory(const volatile void* address, void* value, size_t size);
 	[[nodiscard]] bool DecisionReady(const volatile void* address, size_t size);
+	void NoteDecisionKind(const char* kind) noexcept;   // teemu decisionreadback.py: kind of the next decision read
 	template <typename T>
 	[[nodiscard]] T ReadDecisionValue(const volatile void* address) {
 		T value {};

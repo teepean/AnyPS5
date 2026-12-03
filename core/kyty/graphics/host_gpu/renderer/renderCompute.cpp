@@ -888,6 +888,7 @@ struct IndirectThreadPass {
 		    {0, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute, nullptr},
 		    {1, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute, nullptr},
 		    {2, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute, nullptr},
+		    {3, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute, nullptr},   // sr64-9f
 		};
 		vk::DescriptorSetLayoutCreateInfo layout_info {};
 		layout_info.flags        = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
@@ -930,7 +931,12 @@ struct IndirectThreadPass {
 		uint32_t args_index;
 		uint32_t groups_index;
 		uint32_t limit_index;
+		uint32_t max_groups = 0;   // sr64-9f threadscap.py
+		uint32_t max_yz     = 65535;
+		uint32_t hash_lo    = 0;   // sr64-9f threadscapcount.py
+		uint32_t hash_hi    = 0;
 	};
+	std::unique_ptr<Buffer> cap;   // sr64-9f threadscapcount.py: capped-dispatch counter (host-visible)
 
 	GraphicContext&         graphics;
 	vk::DescriptorSetLayout descriptor_layout = nullptr;
@@ -1021,6 +1027,11 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 		                          [](IndirectThreadPass* pass) { delete pass; }};
 	}
 	auto&      pass      = *m_indirect_thread_pass;
+	if (!pass.cap) {   // sr64-9f threadscapcount.py
+		pass.cap = std::make_unique<Buffer>(m_context.GetGraphics(), m_context.GetCommandScheduler(), MemoryUsage::Download, 0,
+		                                    vk::BufferUsageFlagBits::eStorageBuffer, 64);
+		std::memset(pass.cap->Mapped().data(), 0, 64);
+	}
 	const auto vk_buffer = buffer.Handle();
 	const auto alignment = m_context.GetGraphics().StorageMinAlignment();
 	const auto args_base = Common::AlignDown(args_offset, alignment);
@@ -1030,8 +1041,9 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	    thread_limit
 	        ? vk::DescriptorBufferInfo {shader_data.buffer, shader_data.offset, shader_data.range}
 	        : vk::DescriptorBufferInfo {stream.Handle(), scratch_offset, sizeof(scratch_init)},
+	    vk::DescriptorBufferInfo {pass.cap->Handle(), 0, 64},   // sr64-9f threadscapcount.py
 	};
-	std::array<vk::WriteDescriptorSet, 3> writes {};
+	std::array<vk::WriteDescriptorSet, 4> writes {};
 	for (uint32_t index = 0; index < writes.size(); ++index) {
 		writes[index].dstBinding      = index;
 		writes[index].descriptorCount = 1;
@@ -1045,10 +1057,38 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	push.args_index    = static_cast<uint32_t>((args_offset - args_base) / sizeof(uint32_t));
 	push.groups_index  = 0;
 	push.limit_index   = thread_limit ? program.bindings.dispatch_thread_dword : 4u;
+	static const uint32_t threads_cap = [] {   // sr64-9f threadscap.py
+		const char* value = std::getenv("KYTY_THREADS_INDIRECT_CAP");
+		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 0)) : 0u;
+	}();
+	push.max_groups = threads_cap;
+	push.hash_lo    = static_cast<uint32_t>(program.shader_hash);   // sr64-9f threadscapcount.py
+	push.hash_hi    = static_cast<uint32_t>(program.shader_hash >> 32u);
+	if (threads_cap != 0) {
+		static auto     next_report = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+		static uint32_t reported    = 0;
+		if (const auto now = std::chrono::steady_clock::now(); now >= next_report) {
+			next_report = now + std::chrono::seconds(10);
+			pass.cap->Invalidate(0, 64);
+			const auto* c = reinterpret_cast<const volatile uint32_t*>(pass.cap->Mapped().data());
+			if (const uint32_t all = c[0]; all != reported) {
+				std::fprintf(stderr,
+				             "[kyty-threads-cap] %u capped in the last 10 s (%u in all); first: threads %u %u %u, local x %u, "
+				             "cs 0x%08x%08x\n",
+				             all - reported, all, c[1], c[2], c[3], c[4], c[6], c[5]);
+				reported = all;
+			}
+		}
+	}
 
+	static const bool threads_lean = [] {   // sr64-9f threadslean.py
+		const char* value = std::getenv("KYTY_THREADS_INDIRECT_LEAN");
+		return value != nullptr && value[0] == '1';
+	}();
 	vk::MemoryBarrier before {};
-	before.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite |
-	                       vk::AccessFlagBits::eHostWrite;
+	before.srcAccessMask = threads_lean ? vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite
+	                                    : vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite |
+	                                          vk::AccessFlagBits::eHostWrite;
 	before.dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite;
 	vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
 	                          vk::PipelineStageFlagBits::eComputeShader, {}, 1, &before, 0, nullptr,
@@ -1080,7 +1120,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 		    return image.written && image.resource_class ==
 		                                ShaderRecompiler::IR::ImageResourceClass::Storage;
 	    });
-	if (has_storage_writes) {
+	if (has_storage_writes && !threads_lean) {
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	}
 	const bool debug_marker = DebugMarkersEnabled();
@@ -1094,7 +1134,12 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	if (debug_marker) {
 		vk_buffer.endDebugLabel();
 	}
-	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	if (threads_lean) {   // sr64-9f threadslean.py: the deferred dispatch barrier, as for the other dispatches
+		m_deferred_barrier       = true;
+		m_deferred_barrier_queue = m_guest_queue;
+	} else {
+		ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	}
 	ResetBindings();
 }
 
@@ -1206,7 +1251,29 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		const bool chained = std::exchange(m_dispatch_chained, false) && m_deferred_barrier;
 		m_barrier_stats.dispatches++;
 		m_barrier_stats.chained += chained ? 1u : 0u;
-		if (!chained) {
+		static const bool merge_indirect = [] {   // sr64-9f mergeindirect.py
+			const char* value = std::getenv("KYTY_MERGE_INDIRECT_BARRIERS");
+			return value != nullptr && value[0] == '1';
+		}();
+		if (!chained && merge_indirect) {
+			m_barrier_stats.indirect_barriers++;
+			const bool hazard = HasStorageWrites(input_info, bindings, indirect_writes);
+			m_barrier_stats.hazard += hazard ? 1u : 0u;
+			vk::MemoryBarrier barrier {};
+			barrier.srcAccessMask = hazard ? vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite
+			                               : vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
+			barrier.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead |
+			                        (hazard ? vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite
+			                                : vk::AccessFlags {});
+			vk_buffer.pipelineBarrier(hazard ? vk::PipelineStageFlags {vk::PipelineStageFlagBits::eAllCommands}
+			                                 : vk::PipelineStageFlagBits::eAllGraphics |
+			                                       vk::PipelineStageFlagBits::eComputeShader |
+			                                       vk::PipelineStageFlagBits::eTransfer,
+			                          vk::PipelineStageFlagBits::eDrawIndirect |
+			                              (hazard ? vk::PipelineStageFlags {vk::PipelineStageFlagBits::eComputeShader}
+			                                      : vk::PipelineStageFlags {}),
+			                          {}, 1, &barrier, 0, nullptr, 0, nullptr);
+		} else if (!chained) {
 			m_barrier_stats.indirect_barriers++;
 			if (HasStorageWrites(input_info, bindings, indirect_writes)) {
 				m_barrier_stats.hazard++;

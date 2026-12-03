@@ -356,6 +356,15 @@ void CommandRecorder::copyBuffer(vk::Buffer source, vk::Buffer destination, uint
                                  const vk::BufferCopy* regions) const {
 		CmdCounter(51);
 	const InternalLabel internal_label(*this, "k-copybuf");
+	{   // sr64-9f: big copies in the hang report's work ring
+		uint64_t bytes = 0;
+		for (uint32_t i = 0; i < count; i++) {
+			bytes += regions[i].size;
+		}
+		if (bytes >= Sr9fBigBytes) {
+			Sr9fNoteInternalWork(Sr9fTransferTag(1, bytes));
+		}
+	}
 	if (m_stream == nullptr) {
 		m_direct.copyBuffer(source, destination, count, regions);
 		return;
@@ -425,6 +434,16 @@ void CommandRecorder::copyImageToBuffer(vk::Image source, vk::ImageLayout source
                                         const vk::BufferImageCopy* regions) const {
 		CmdCounter(24);
 	const InternalLabel internal_label(*this, "k-img2buf");
+	{   // sr64-9f: big image transfers in the hang report's work ring
+		uint64_t texels = 0;
+		for (uint32_t i = 0; i < count; i++) {
+			texels += uint64_t {regions[i].imageExtent.width} * regions[i].imageExtent.height *
+			          regions[i].imageExtent.depth * std::max(regions[i].imageSubresource.layerCount, 1u);
+		}
+		if (texels >= Sr9fBigTexels) {
+			Sr9fNoteInternalWork(Sr9fTransferTag(4, texels));
+		}
+	}
 	if (m_stream == nullptr) {
 		m_direct.copyImageToBuffer(source, source_layout, destination, count, regions);
 		return;
@@ -441,6 +460,16 @@ void CommandRecorder::copyBufferToImage(vk::Buffer source, vk::Image destination
                                         const vk::BufferImageCopy* regions) const {
 		CmdCounter(25);
 	const InternalLabel internal_label(*this, "k-buf2img");
+	{   // sr64-9f: big image transfers in the hang report's work ring
+		uint64_t texels = 0;
+		for (uint32_t i = 0; i < count; i++) {
+			texels += uint64_t {regions[i].imageExtent.width} * regions[i].imageExtent.height *
+			          regions[i].imageExtent.depth * std::max(regions[i].imageSubresource.layerCount, 1u);
+		}
+		if (texels >= Sr9fBigTexels) {
+			Sr9fNoteInternalWork(Sr9fTransferTag(3, texels));
+		}
+	}
 	if (m_stream == nullptr) {
 		m_direct.copyBufferToImage(source, destination, destination_layout, count, regions);
 		return;

@@ -26,6 +26,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
 #include <array>
 #include <bit>
 #include <cinttypes>
@@ -954,6 +959,29 @@ static void LogPipelineStatistics(GraphicContext& graphics, vk::Pipeline pipelin
 	}
 }
 
+// sr64-9f KYTY_COMPUTE_NO_OPT=1 | <hash>[,<hash>...] (SR64-work/e5/plog/computenoopt.py)
+static bool ComputeNoOpt(uint64_t hash) {
+	static const std::vector<uint64_t> hashes = [] {
+		std::vector<uint64_t> list;
+		const char*           value = std::getenv("KYTY_COMPUTE_NO_OPT");
+		if (value == nullptr || value[0] == '\0') return list;
+		if (value[0] == '1' && value[1] == '\0') {
+			list.push_back(0);   // all
+			return list;
+		}
+		while (*value != '\0') {
+			char*      end = nullptr;
+			const auto h   = std::strtoull(value, &end, 16);
+			if (end == value) break;
+			list.push_back(h);
+			value = *end == ',' ? end + 1 : end;
+		}
+		return list;
+	}();
+	if (hashes.empty()) return false;
+	return hashes.front() == 0 || std::find(hashes.begin(), hashes.end(), hash) != hashes.end();
+}
+
 vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                                  const ShaderModule& module, vk::PipelineCache driver_cache,
                                  bool lookup, std::chrono::nanoseconds* driver_time) {
@@ -982,6 +1010,10 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
 	}
 	if (lookup) {
 		info.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired;
+	}
+	const bool no_opt = ComputeNoOpt(module.info.shader_hash);   // sr64-9f
+	if (no_opt) {
+		info.flags |= vk::PipelineCreateFlagBits::eDisableOptimization;
 	}
 	const bool diag = graphics.pipeline_executable_info_enabled && ShaderDiagWanted(module.info.shader_hash);
 	if (diag) {
@@ -1030,15 +1062,182 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "[kyty-gpl] compute-driver {:.6f} s 0x{:016x} module={} spirv_words={} mode={} result={} @{}\n",
 		    std::chrono::duration<double>(elapsed).count(), module.info.shader_hash, module.id,
-		    module.spirv_words, lookup ? "lookup" : "create", vk::to_string(result),
+		    module.spirv_words, lookup ? (no_opt ? "lookup-no-opt" : "lookup") : (no_opt ? "create-no-opt" : "create"), vk::to_string(result),
 		    finished.time_since_epoch().count()));
 	}
 #endif
 	return result;
 }
 
+namespace {
+// sr64-9f twostage.py: the background creation of full (inlined) compute pipelines and their hand-over
+struct TwoStageJob {
+	GraphicContext*    graphics;
+	ShaderModule       module;
+	vk::PipelineLayout layout;
+	vk::Pipeline       fast;
+	vk::PipelineCache  cache;
+	double             fast_seconds;
+};
+struct TwoStage {
+	std::mutex                                               mutex;
+	std::condition_variable                                  wake;
+	std::deque<TwoStageJob>                                  jobs;
+	std::unordered_map<vk::Pipeline::CType, vk::Pipeline>    ready;   // fast -> full
+	std::atomic<uint32_t>                                    ready_count {0};
+	std::vector<std::pair<std::chrono::steady_clock::time_point, vk::Pipeline>> retired;
+	GraphicContext*                                          graphics = nullptr;
+	bool                                                     started  = false;
+	vk::PipelineCache                                        persistent = nullptr;   // sr64-9f twostagepersist.py
+	bool                                                     busy       = false;
+	std::atomic<bool>                                        persist_dirty {false};
+	static TwoStage& Get() {
+		static auto* t = new TwoStage;   // never destroyed: the worker may outlive static destruction
+		return *t;
+	}
+};
+
+void TwoStageWorker() {
+	auto& t = TwoStage::Get();
+	for (;;) {
+		TwoStageJob job;
+		{
+			std::unique_lock lock(t.mutex);
+			t.wake.wait(lock, [&] { return !t.jobs.empty(); });
+			job = std::move(t.jobs.front());
+			t.jobs.pop_front();
+		}
+		vk::PipelineShaderStageCreateInfo                 stage {};
+		vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup {};
+		stage.stage  = vk::ShaderStageFlagBits::eCompute;
+		stage.module = job.module.module;
+		stage.pName  = "main";
+		const auto wave_size = job.module.info.wave_size;
+		if (job.graphics->compute_subgroup_size_control_enabled && wave_size >= job.graphics->min_subgroup_size &&
+		    wave_size <= job.graphics->max_subgroup_size) {
+			subgroup.requiredSubgroupSize = wave_size;
+			stage.pNext                   = &subgroup;
+		}
+		vk::ComputePipelineCreateInfo info {};
+		if (job.module.info.info.uses_gds) info.flags = vk::PipelineCreateFlagBits::eDispatchBase;
+		info.stage  = stage;
+		info.layout = job.layout;
+		vk::Pipeline full = nullptr;
+		const auto   t0   = std::chrono::steady_clock::now();
+		// sr64-9f twostagepersist.py: into Kyty's persistent pipeline cache (saved to disk), so the next start's warm-up
+		// lookup finds it; never the caller's cache, which may be a warm-up thread's (destroyed when the warm-up ends)
+		vk::PipelineCache persist = nullptr;
+		{
+			std::lock_guard lock(t.mutex);
+			persist = t.persistent;
+			t.busy  = persist != nullptr;
+		}
+		const auto   result = job.graphics->device.createComputePipelines(persist, 1, &info, nullptr, &full);
+		{
+			std::lock_guard lock(t.mutex);
+			t.busy = false;
+		}
+		if (persist != nullptr && result == vk::Result::eSuccess) {
+			t.persist_dirty.store(true, std::memory_order_release);
+		}
+		const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+		std::fprintf(stderr, "[kyty-two-stage] cs 0x%016llx: fast pipeline %.2f s, full pipeline %.2f s (%s)\n",
+		             static_cast<unsigned long long>(job.module.info.shader_hash), job.fast_seconds, seconds,
+		             vk::to_string(result).c_str());
+		if (result != vk::Result::eSuccess || full == nullptr) continue;
+		std::lock_guard lock(t.mutex);
+		t.ready[static_cast<vk::Pipeline::CType>(job.fast)] = full;
+		t.ready_count.fetch_add(1, std::memory_order_release);
+	}
+}
+
+void QueueFullComputePipeline(GraphicContext& graphics, const ShaderModule& module, const PipelineCache::Pipeline& fast,
+                              vk::PipelineCache cache, double fast_seconds) {
+	auto&           t = TwoStage::Get();
+	std::lock_guard lock(t.mutex);
+	t.graphics = &graphics;
+	if (!t.started) {
+		t.started = true;
+		std::thread(TwoStageWorker).detach();
+	}
+	t.jobs.push_back({&graphics, module, fast.pipeline_layout, fast.pipeline, cache, fast_seconds});
+	t.wake.notify_one();
+}
+}
+
+// sr64-9f twostage.py: on the execute thread, put a finished full pipeline in place of the fast one (same layout)
+void TwoStageSwap(PipelineCache::Pipeline& pipeline, uint64_t hash) {
+	auto& t = TwoStage::Get();
+	if (t.ready_count.load(std::memory_order_acquire) == 0) return;
+	std::lock_guard lock(t.mutex);
+	const auto      now = std::chrono::steady_clock::now();
+	for (auto it = t.retired.begin(); it != t.retired.end();) {   // fast pipelines 30 s after their swap
+		if (now - it->first > std::chrono::seconds(30) && t.graphics != nullptr) {
+			t.graphics->device.destroyPipeline(it->second, nullptr);
+			it = t.retired.erase(it);
+		} else {
+			++it;
+		}
+	}
+	const auto found = t.ready.find(static_cast<vk::Pipeline::CType>(pipeline.pipeline));
+	if (found == t.ready.end()) return;
+	t.retired.emplace_back(now, pipeline.pipeline);
+	pipeline.pipeline = found->second;
+	t.ready.erase(found);
+	t.ready_count.fetch_sub(1, std::memory_order_release);
+	std::fprintf(stderr, "[kyty-two-stage] cs 0x%016llx: full pipeline swapped in\n", static_cast<unsigned long long>(hash));
+}
+
+// sr64-9f twostagepersist.py
+void TwoStageSetPersistentCache(vk::PipelineCache cache) {
+	auto&           t = TwoStage::Get();
+	std::lock_guard lock(t.mutex);
+	t.persistent = cache;
+}
+
+bool TwoStageDropPersistentCache() {
+	auto&           t = TwoStage::Get();
+	std::lock_guard lock(t.mutex);
+	t.persistent = nullptr;
+	return t.busy;
+}
+
+bool TwoStageTakePersistDirty() {
+	return TwoStage::Get().persist_dirty.exchange(false, std::memory_order_acq_rel);
+}
+
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const ShaderModule& module, vk::PipelineCache driver_cache) {
+	if (const auto fast = FastShaderModuleFor(module.module); fast) {   // sr64-9f twostage.py
+		if (FindComputePipeline(graphics, pipeline, module, driver_cache)) {   // the full pipeline is cached already
+			return;
+		}
+		if (graphics.pipeline_cache_lookup_enabled) {   // sr64-9f twostagepersist.py: the driver's own disk cache
+			const auto   t1    = std::chrono::steady_clock::now();
+			const auto   probe = CreateComputePipeline(graphics, pipeline, module, nullptr, true);
+			const double probe_seconds =
+			    std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+			std::fprintf(stderr, "[kyty-two-stage] cs 0x%016llx: driver disk-cache probe %s in %.2f s\n",
+			             static_cast<unsigned long long>(module.info.shader_hash), vk::to_string(probe).c_str(),
+			             probe_seconds);
+			if (probe == vk::Result::eSuccess && pipeline.pipeline != nullptr) {
+				return;
+			}
+			graphics.device.destroyPipeline(pipeline.pipeline, nullptr);
+			graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
+			graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
+			pipeline = {};
+		}
+		ShaderModule fast_module = module;
+		fast_module.module       = fast;
+		const auto t0            = std::chrono::steady_clock::now();
+		if (CreateComputePipeline(graphics, pipeline, fast_module, driver_cache, false) == vk::Result::eSuccess &&
+		    pipeline.pipeline != nullptr) {
+			QueueFullComputePipeline(graphics, module, pipeline, driver_cache,
+			                         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+			return;
+		}
+	}
 	const auto result = CreateComputePipeline(graphics, pipeline, module, driver_cache, false);
 	if (result != vk::Result::eSuccess) {
 		EXIT("vkCreateComputePipelines failed: %s, cs 0x%016" PRIx64 "\n", vk::to_string(result).c_str(),
@@ -1050,6 +1249,23 @@ bool FindComputePipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipe
                          const ShaderModule& module, vk::PipelineCache cache) {
 	if (!graphics.pipeline_cache_lookup_enabled || cache == nullptr) {
 		return false;
+	}
+	{   // sr64-9f twostageforce.py: KYTY_TWO_STAGE_FORCE=<hashes>: no warm-up lookup for these programs
+		static const std::vector<uint64_t> forced = [] {
+			std::vector<uint64_t> list;
+			const char*           value = std::getenv("KYTY_TWO_STAGE_FORCE");
+			while (value != nullptr && *value != '\0') {
+				char*      end = nullptr;
+				const auto h   = std::strtoull(value, &end, 16);
+				if (end == value) break;
+				list.push_back(h);
+				value = *end == ',' ? end + 1 : end;
+			}
+			return list;
+		}();
+		if (std::find(forced.begin(), forced.end(), module.info.shader_hash) != forced.end()) {
+			return false;
+		}
 	}
 	if (CreateComputePipeline(graphics, pipeline, module, cache, true) == vk::Result::eSuccess &&
 	    pipeline.pipeline != nullptr) {

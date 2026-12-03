@@ -130,6 +130,20 @@ bool CommandScheduler::InDeferredOperation() noexcept {
 	return g_deferred_callback_scheduler != nullptr;
 }
 
+namespace {
+std::atomic<CommandScheduler*> g_sr9f_note_scheduler {nullptr};   // sr64-9f: Sr9fNoteInternalWork
+}
+
+void Sr9fNoteInternalWork(uint64_t tag) noexcept {
+#if defined(ANYPS5_KYTY)
+	if (auto* scheduler = g_sr9f_note_scheduler.load(std::memory_order_relaxed); scheduler != nullptr) {
+		scheduler->GetMasterSemaphore().NoteWork(scheduler->CurrentTick(), tag);
+	}
+#else
+	(void)tag;
+#endif
+}
+
 CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graphics,
                                    bool deferred_recording)
     : m_master(graphics), m_context(context), m_graphics(graphics), m_deferred(deferred_recording) {
@@ -139,6 +153,7 @@ CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graph
 	}
 	m_lanes[0] = std::make_unique<LaneState>(*this, 0, graphics.queue_family, graphics.queue, graphics.queue_mutex);
 	StartLaneThreads(*m_lanes[0]);
+	g_sr9f_note_scheduler.store(this, std::memory_order_relaxed);
 }
 
 CommandScheduler::~CommandScheduler() {

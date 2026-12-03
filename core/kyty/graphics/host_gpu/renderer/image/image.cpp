@@ -16,6 +16,9 @@
 #include <chrono>
 #include <cstdint>
 #include <fmt/format.h>
+#include <cstdio>
+#include <mutex>
+#include <unordered_map>
 #include <xxhash.h>
 
 namespace Libs::Graphics {
@@ -329,8 +332,56 @@ Image::Barriers Image::GetBarriersLocal(vk::ImageLayout                      des
 	return barriers;
 }
 
+namespace {
+// sr64-9f KYTY_TRANSIT_STATS=1 (SR64-work/e5/plog/transitstats.py): Image::Transit barriers by caller and by
+// (old -> new layout, source -> destination access), every 10 s on stderr ([kyty-transits], top 30)
+bool TransitStatsOn() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_TRANSIT_STATS");
+		return value != nullptr && value[0] == '1';
+	}();
+	return on;
+}
+
+template <typename B>
+void NoteTransit(const std::source_location& site, const B& barriers) {
+	static std::mutex                                mutex;
+	static std::unordered_map<std::string, uint64_t> counts;
+	static uint64_t                                  calls = 0, entries = 0;
+	static auto                                      last  = std::chrono::steady_clock::now();
+	std::string file = site.file_name();
+	if (const auto slash = file.rfind('/'); slash != std::string::npos) {
+		file = file.substr(slash + 1);
+	}
+	std::lock_guard lock(mutex);
+	calls++;
+	for (const auto& barrier: barriers) {
+		entries++;
+		counts[fmt::format("{}:{} L{}->{} A{:x}->{:x}", file, site.line(), static_cast<int>(barrier.oldLayout),
+		                   static_cast<int>(barrier.newLayout), static_cast<uint64_t>(barrier.srcAccessMask),
+		                   static_cast<uint64_t>(barrier.dstAccessMask))]++;
+	}
+	const auto now = std::chrono::steady_clock::now();
+	if (now - last < std::chrono::seconds(10)) {
+		return;
+	}
+	last = now;
+	std::vector<std::pair<std::string, uint64_t>> rows(counts.begin(), counts.end());
+	std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+	std::string text = fmt::format("[kyty-transits] last 10 s: {} Transit barrier calls, {} image barriers;", calls, entries);
+	for (size_t i = 0; i < rows.size() && i < 30; i++) {
+		text += fmt::format(" {} {};", rows[i].first, rows[i].second);
+	}
+	std::fprintf(stderr, "%s\n", text.c_str());
+	counts.clear();
+	calls   = 0;
+	entries = 0;
+}
+}
+
 void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
-                    std::optional<ImageSubresourceRange> range, CommandRecorder command_buffer) {
+                    std::optional<ImageSubresourceRange> range, CommandRecorder command_buffer,
+                    std::source_location site) {
 	const auto transfer_access =
 	    vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite;
 	vk::PipelineStageFlags2 destination_stage {};
@@ -346,6 +397,9 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
 	    GetBarriers(destination_layout, destination_access, destination_stage, range);
 	if (barriers.empty()) {
 		return;
+	}
+	if (TransitStatsOn()) {
+		NoteTransit(site, barriers);   // sr64-9f
 	}
 	m_scheduler.EndRendering();
 	vk::DependencyInfo dependency {};

@@ -62,7 +62,7 @@ void MasterSemaphore::ReportStall(uint64_t tick) {
 			shaders[count++] = shader;
 		}
 	}
-	std::fprintf(stderr, "[kyty] shaders of the unfinished tick %" PRIu64 " (bit 63 batched translated, 62 pixel, 61 vertex, else compute), last first:", reached + TickStep);
+	std::fprintf(stderr, "[kyty] shaders of the unfinished tick %" PRIu64 " (bit 63 batched translated, 62 pixel, 61 vertex, else compute; sr64-9f: 0x1a<k>.. Kyty transfer k = 1 copy / 2 fill / 3 buf->img / 4 img->buf, low 48 bits bytes or texels; 0x0d.. dispatch, low 48 bits groups), last first:", reached + TickStep);
 	for (size_t i = 0; i < count; i++) {
 		std::fprintf(stderr, " 0x%016" PRIx64, shaders[i]);
 	}

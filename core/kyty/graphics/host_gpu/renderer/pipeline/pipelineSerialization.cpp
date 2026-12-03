@@ -36,6 +36,53 @@ namespace Libs::Graphics {
 
 namespace {
 
+// sr64-9f KYTY_SPIRV_DONTINLINE=<hash>[,<hash>...] (SR64-work/e5/plog/dontinline.py)
+bool Sr9fDontInlineWanted(uint64_t hash) {
+	static const std::vector<uint64_t> hashes = [] {
+		std::vector<uint64_t> list;
+		const char*           value = std::getenv("KYTY_SPIRV_DONTINLINE");
+		while (value != nullptr && *value != '\0') {
+			char*      end = nullptr;
+			const auto h   = std::strtoull(value, &end, 16);
+			if (end == value) break;
+			list.push_back(h);
+			value = *end == ',' ? end + 1 : end;
+		}
+		return list;
+	}();
+	return std::find(hashes.begin(), hashes.end(), hash) != hashes.end();
+}
+
+// FunctionControl DontInline (and not Inline) on every function but the entry points with min_size or more
+// instructions and two or more calls; returns how many functions it marked
+uint32_t Sr9fDontInline(std::vector<uint32_t>& words, uint32_t min_size) {
+	if (words.size() < 5) return 0;
+	std::unordered_map<uint32_t, uint32_t> entry, calls, size, control_at;
+	uint32_t current = 0;
+	for (size_t i = 5; i < words.size();) {
+		const uint32_t count = words[i] >> 16u, opcode = words[i] & 0xffffu;
+		if (count == 0 || i + count > words.size()) break;
+		if (opcode == 15 && count >= 3) entry[words[i + 2]] = 1;                       // OpEntryPoint
+		if (opcode == 54 && count >= 5) {                                              // OpFunction
+			current             = words[i + 2];
+			control_at[current] = static_cast<uint32_t>(i + 3);
+		} else if (opcode == 56) {                                                     // OpFunctionEnd
+			current = 0;
+		} else if (current != 0) {
+			size[current]++;
+		}
+		if (opcode == 57 && count >= 4) calls[words[i + 3]]++;                         // OpFunctionCall
+		i += count;
+	}
+	uint32_t marked = 0;
+	for (const auto& [fn, at]: control_at) {
+		if (entry.contains(fn) || size[fn] < min_size || calls[fn] < 2) continue;
+		words[at] = (words[at] & ~1u) | 2u;   // DontInline, not Inline
+		marked++;
+	}
+	return marked;
+}
+
 using ShaderRecompiler::IR::IoAll;
 using ShaderRecompiler::IR::Reader;
 using ShaderRecompiler::IR::Writer;
@@ -340,6 +387,11 @@ bool PipelineCache::ReadRecord(std::span<const uint8_t> frame_bytes, StoreRecord
 			DumpShaderDiagSpirv(module.info.shader_hash, plain_spirv, "store-plain");
 			// yotei/debug-markers (graphicsTranslated.h): dump Kyty's SPIR-V, or create the module from a translation
 			const auto translated = GraphicsTranslated::NoteModule(record.key.stage, record.key.hash, module.id, spirv);
+			if (translated.empty() && Sr9fDontInlineWanted(module.info.shader_hash)) {   // sr64-9f dontinline.py
+				const auto marked = Sr9fDontInline(spirv, 64);
+				Log::WriteToConsoleAndLog(fmt::format("[kyty-diag] cs 0x{:016x}: {} functions marked DontInline\n",
+				                                      module.info.shader_hash, marked));
+			}
 			module.module      = CompileSPV(translated.empty() ? spirv : translated, m_graphics.device);
 			module.translated  = !translated.empty();
 			module.spirv_words = static_cast<uint32_t>(spirv.size());

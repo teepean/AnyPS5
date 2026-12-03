@@ -4,6 +4,14 @@
 #include "graphics/guest_gpu/gpu_defs.h"
 
 #include <array>
+#include <algorithm>
+#include <atomic>
+#include <mutex>
+#include <cstdio>
+#include <cstdlib>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 VULKAN_HPP_DEFAULT_DISPATCH_LOADER_DYNAMIC_STORAGE
 
@@ -122,13 +130,193 @@ void RequireVulkanSuccess(vk::Result result, const char* operation) {
 	}
 }
 
+namespace {
+// sr64-9f KYTY_HELPER_DONTINLINE_MIN=<N> (SR64-work/e5/plog/helperdontinline.py)
+uint32_t HelperDontInlineMin() {
+	static const uint32_t min_calls = [] {
+		const char* value = std::getenv("KYTY_HELPER_DONTINLINE_MIN");
+		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
+	}();
+	return min_calls;
+}
+
+// a copy of code with DontInline on the big, much-called leaf helpers; empty when nothing qualifies
+std::vector<uint32_t> MarkBigHelpersDontInline(std::span<const uint32_t> code, uint32_t min_calls) {
+	constexpr uint32_t MinSize = 64;
+	if (code.size() < 5) return {};
+	std::unordered_map<uint32_t, uint32_t>                     size, calls;
+	std::unordered_map<uint32_t, size_t>                       control_at;
+	std::unordered_map<uint32_t, std::vector<uint32_t>>        callees;
+	std::vector<uint32_t>                                      entries;
+	uint32_t                                                   current = 0;
+	for (size_t i = 5; i < code.size();) {
+		const uint32_t count = code[i] >> 16u, opcode = code[i] & 0xffffu;
+		if (count == 0 || i + count > code.size()) return {};
+		if (opcode == 15 && count >= 3) entries.push_back(code[i + 2]);   // OpEntryPoint
+		if (opcode == 54 && count >= 5) {                                 // OpFunction
+			current             = code[i + 2];
+			control_at[current] = i + 3;
+		} else if (opcode == 56) {                                        // OpFunctionEnd
+			current = 0;
+		} else if (current != 0) {
+			size[current]++;
+		}
+		if (opcode == 57 && count >= 4) {                                 // OpFunctionCall
+			calls[code[i + 3]]++;
+			if (current != 0) callees[current].push_back(code[i + 3]);
+		}
+		i += count;
+	}
+	std::unordered_set<uint32_t> marked;
+	for (const auto& [function, at]: control_at) {
+		if (std::find(entries.begin(), entries.end(), function) == entries.end() && size[function] >= MinSize &&
+		    calls[function] >= min_calls) {
+			marked.insert(function);
+		}
+	}
+	for (bool changed = true; changed;) {   // keep only those that call no other marked function
+		changed = false;
+		for (auto it = marked.begin(); it != marked.end();) {
+			const auto& list   = callees[*it];
+			const bool  nested = std::any_of(list.begin(), list.end(),
+			                                 [&](uint32_t callee) { return callee != *it && marked.contains(callee); });
+			if (nested) {
+				it      = marked.erase(it);
+				changed = true;
+			} else {
+				++it;
+			}
+		}
+	}
+	if (marked.empty()) return {};
+	std::vector<uint32_t> out(code.begin(), code.end());
+	for (const auto function: marked) {
+		auto& control = out[control_at[function]];
+		control       = (control & ~1u) | 2u;   // DontInline, not Inline
+	}
+	static std::atomic<uint32_t> logged {0};
+	if (logged.fetch_add(1, std::memory_order_relaxed) < 64) {
+		std::fprintf(stderr, "[kyty-helper-dontinline] module of %zu words: %zu helper(s) marked DontInline\n", code.size(),
+		             marked.size());
+	}
+	return out;
+}
+}
+
+namespace {
+bool TwoStageOn() {   // sr64-9f twostage.py
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_TWO_STAGE");
+		return value != nullptr && value[0] == '1';
+	}();
+	return on;
+}
+std::mutex                                            g_fast_modules_mutex;
+std::unordered_map<VkShaderModule, vk::ShaderModule> g_fast_modules;
+}
+
+uint32_t TwoStageMinWords() {
+	static const uint32_t words = [] {
+		const char* value = std::getenv("KYTY_TWO_STAGE_MIN_WORDS");
+		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 100000u;
+	}();
+	return words;
+}
+
+// the fast stage's rule (libprosperopkg-4a's harness): a copy of code with DontInline on 24+ instruction functions
+// with 2+ calls, greedily by size x calls, no marked function calling or called by another; empty when none
+std::vector<uint32_t> MarkGreedyDontInline(std::span<const uint32_t> code) {
+	if (code.size() < 5) return {};
+	std::unordered_map<uint32_t, uint32_t>              size, calls;
+	std::unordered_map<uint32_t, size_t>                control_at;
+	std::unordered_map<uint32_t, std::vector<uint32_t>> callees, callers;
+	std::vector<uint32_t>                               entries;
+	uint32_t                                            current = 0;
+	for (size_t i = 5; i < code.size();) {
+		const uint32_t count = code[i] >> 16u, opcode = code[i] & 0xffffu;
+		if (count == 0 || i + count > code.size()) return {};
+		if (opcode == 15 && count >= 3) entries.push_back(code[i + 2]);
+		if (opcode == 54 && count >= 5) {
+			current             = code[i + 2];
+			control_at[current] = i + 3;
+		} else if (opcode == 56) {
+			current = 0;
+		} else if (current != 0) {
+			size[current]++;
+			if (opcode == 57 && count >= 4) {
+				calls[code[i + 3]]++;
+				callees[current].push_back(code[i + 3]);
+				callers[code[i + 3]].push_back(current);
+			}
+		}
+		i += count;
+	}
+	std::vector<uint32_t> candidates;
+	for (const auto& [function, at]: control_at) {
+		if (std::find(entries.begin(), entries.end(), function) == entries.end() && size[function] >= 24 &&
+		    calls[function] >= 2) {
+			candidates.push_back(function);
+		}
+	}
+	std::sort(candidates.begin(), candidates.end(), [&](uint32_t a, uint32_t b) {
+		return uint64_t {size[a]} * calls[a] > uint64_t {size[b]} * calls[b];
+	});
+	std::unordered_set<uint32_t> marked;
+	for (const auto function: candidates) {
+		const auto touches = [&](const std::vector<uint32_t>& list) {
+			return std::any_of(list.begin(), list.end(), [&](uint32_t f) { return marked.contains(f); });
+		};
+		if (touches(callees[function]) || touches(callers[function])) continue;
+		marked.insert(function);
+	}
+	if (marked.empty()) return {};
+	std::vector<uint32_t> out(code.begin(), code.end());
+	for (const auto function: marked) {
+		auto& control = out[control_at[function]];
+		control       = (control & ~1u) | 2u;
+	}
+	static std::atomic<uint32_t> logged {0};
+	if (logged.fetch_add(1, std::memory_order_relaxed) < 64) {
+		std::fprintf(stderr, "[kyty-two-stage] module of %zu words: fast stage with %zu function(s) DontInline\n",
+		             code.size(), marked.size());
+	}
+	return out;
+}
+
+vk::ShaderModule FastShaderModuleFor(vk::ShaderModule module) {
+	if (!TwoStageOn() || module == nullptr) return nullptr;
+	std::lock_guard lock(g_fast_modules_mutex);
+	const auto      found = g_fast_modules.find(static_cast<VkShaderModule>(module));
+	return found != g_fast_modules.end() ? found->second : vk::ShaderModule {};
+}
+
 vk::ShaderModule CompileSPV(std::span<const uint32_t> code, vk::Device device) {
+	std::vector<uint32_t> marked;   // sr64-9f helperdontinline.py / twostage.py / twostagegreedy.py
+	vk::ShaderModule      fast = nullptr;
+	if (TwoStageOn()) {
+		if (code.size() >= TwoStageMinWords()) {   // keep the original, make a greedy DontInline copy the fast stage
+			marked = MarkGreedyDontInline(code);
+			if (!marked.empty()) {
+				vk::ShaderModuleCreateInfo fast_info {};
+				fast_info.codeSize = marked.size() * sizeof(uint32_t);
+				fast_info.pCode    = marked.data();
+				if (device.createShaderModule(&fast_info, nullptr, &fast) != vk::Result::eSuccess) fast = nullptr;
+			}
+		}
+	} else if (const auto min_calls = HelperDontInlineMin(); min_calls != 0) {
+		marked = MarkBigHelpersDontInline(code, min_calls);
+		if (!marked.empty()) code = marked;
+	}
 	vk::ShaderModuleCreateInfo create_info {};
 	create_info.codeSize    = code.size_bytes();
 	create_info.pCode       = code.data();
 	vk::ShaderModule module = nullptr;
 	RequireVulkanSuccess(device.createShaderModule(&create_info, nullptr, &module),
 	                     "create SPIR-V shader module");
+	if (fast) {   // sr64-9f twostage.py
+		std::lock_guard lock(g_fast_modules_mutex);
+		g_fast_modules[static_cast<VkShaderModule>(module)] = fast;
+	}
 	return module;
 }
 

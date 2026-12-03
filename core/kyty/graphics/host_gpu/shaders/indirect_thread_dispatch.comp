@@ -14,18 +14,45 @@ layout(std430, binding = 2) writeonly buffer limit_buf {
     uint limit[];
 };
 
+layout(std430, binding = 3) buffer cap_buf {   // sr64-9f threadscapcount.py
+    uint cap_count;
+    uint cap_first[7];   // thread counts x y z, local x, program hash low, high
+};
+
 layout(push_constant) uniform push_data {
     uvec3 local_size;
     uint  args_index;
     uint  groups_index;
     uint  limit_index;
+    uint  max_groups;   // sr64-9f threadscap.py: 0 = no cap
+    uint  max_yz;
+    uint  hash_lo;
+    uint  hash_hi;
 };
 
 void main() {
+    uvec3 counts;
+    uvec3 thread_counts;
     for (uint axis = 0u; axis < 3u; axis++) {
         const uint threads = args[args_index + axis];
         const uint size    = max(local_size[axis], 1u);
-        groups[groups_index + axis] = threads / size + ((threads % size) != 0u ? 1u : 0u);
-        limit[limit_index + axis]   = threads;
+        thread_counts[axis]       = threads;
+        counts[axis]              = threads / size + ((threads % size) != 0u ? 1u : 0u);
+        limit[limit_index + axis] = threads;
+    }
+    if (max_groups != 0u && (counts.y > max_yz || counts.z > max_yz ||
+                             float(counts.x) * float(counts.y) * float(counts.z) > float(max_groups))) {
+        if (atomicAdd(cap_count, 1u) == 0u) {
+            cap_first[0] = thread_counts.x;
+            cap_first[1] = thread_counts.y;
+            cap_first[2] = thread_counts.z;
+            cap_first[3] = local_size.x;
+            cap_first[4] = hash_lo;
+            cap_first[5] = hash_hi;
+        }
+        counts = uvec3(0u);
+    }
+    for (uint axis = 0u; axis < 3u; axis++) {
+        groups[groups_index + axis] = counts[axis];
     }
 }

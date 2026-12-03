@@ -1392,6 +1392,139 @@ void TranslatedShaders::LogMark(const Translation* translation, uint64_t base, u
 	}
 }
 
+namespace {
+// sr64-9f KYTY_CLOTH_GUARD_LOG=1 (SR64-work/e5/plog/clothguardlog.py)
+bool ClothGuardLogOn() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_CLOTH_GUARD_LOG");
+		return value != nullptr && value[0] == '1';
+	}();
+	return on;
+}
+
+struct ClothHeader {
+	bool     read = false;
+	uint64_t T = 0, P = 0, evals = 0;
+	uint32_t nverts = 0, d8 = 0, groups = 0, bends = 0, a4 = 0, reason = 0;
+};
+
+// the guarded cloth's rules on the CPU's copy (cloth-guard-body.glsl): 1 nverts, 2 sets, 4 groups, 8 work
+ClothHeader ReadClothHeader(uint64_t T, uint32_t max_verts, uint32_t bend_limit, uint32_t nt) {
+	ClothHeader h;
+	h.T = T;
+	std::array<uint8_t, 0x130> t {};
+	std::array<uint8_t, 0x120> p {};
+	if (!ReadGuest(T, t.data(), t.size())) return h;
+	h.P = Pointer(t.data(), 8);
+	if (!ReadGuest(h.P, p.data(), p.size())) return h;
+	h.read   = true;
+	h.nverts = Dword(p.data(), 0);
+	h.d8     = Dword(t.data(), 0xd8);
+	h.groups = Dword(p.data(), 0x10);
+	h.bends  = Dword(p.data(), 0x14);
+	h.a4     = Dword(t.data(), 0xa4);
+	const auto nv = static_cast<int32_t>(h.nverts);
+	if (!(nv > 0 && static_cast<uint32_t>(nv) <= max_verts)) h.reason |= 1u;
+	if ((h.a4 & 0xffu) > 16u) h.reason |= 2u;
+	if (h.reason != 0) return h;
+	if (h.groups > 4096u || h.bends > 4096u) {
+		h.reason |= 4u;
+		return h;
+	}
+	const auto pc8 = Vsharp(p.data(), 0xc8), pe8 = Vsharp(p.data(), 0xe8);
+	const auto count_at = [](const VsharpRange& vb, uint64_t offset) -> uint32_t {
+		uint32_t value = 0;
+		return vb.size != 0 && offset + 4 <= vb.size && ReadGuest(vb.base + offset, &value, 4) ? value : 0u;
+	};
+	uint64_t sum = 0;
+	for (uint32_t g = 0; g < h.groups; g++) sum += count_at(pc8, uint64_t {g} * 16u + 8u);
+	for (uint32_t g = 0; g < h.bends; g++) sum += std::min(count_at(pe8, uint64_t {g} * 12u + 4u), bend_limit);
+	const uint32_t iters_max = std::max((h.d8 >> 16u) & 0xffu, (h.d8 >> 8u) & 0xffu);
+	h.evals = 2u * sum * std::max(h.d8 & 0xffu, 1u) * std::max(iters_max, 1u) / nt;
+	if (h.evals > 1048576u) h.reason |= 8u;
+	return h;
+}
+
+std::string ClothHeaderText(const ClothHeader& h) {
+	if (!h.read) return fmt::format("T 0x{:x}: not readable", h.T);
+	return fmt::format("T 0x{:x} P 0x{:x} nverts {} T+0xd8 {:08x} (substeps {}, iterations {}/{}) groups {} bends {} T+0xa4 "
+	                   "{:08x} evals {} reasons {}",
+	                   h.T, h.P, static_cast<int32_t>(h.nverts), h.d8, h.d8 & 0xffu, (h.d8 >> 8u) & 0xffu,
+	                   (h.d8 >> 16u) & 0xffu, h.groups, h.bends, h.a4, h.evals, h.reason);
+}
+
+void ClothGuardLog(const std::string& name, const HW::ComputeShaderInfo& cs, std::unique_ptr<Buffer>& counters,
+                   RenderContext& context) {
+	struct State {
+		uint64_t                                takes = 0, invalid = 0, gpu_seen = 0;
+		bool                                    have_first = false;
+		ClothHeader                             first;
+		std::unordered_map<uint64_t, ClothHeader> last;
+		int64_t                                 last_print = 0;
+	};
+	static State s;
+	const uint32_t slot      = name.empty() ? 3u : static_cast<uint32_t>(name.back() - '0');
+	const uint32_t max_verts = slot == 0 ? 64u : slot == 1 ? 512u : slot == 2 ? 1152u : 65536u;
+	const uint32_t bend      = slot == 0 ? 64u : slot == 1 ? 512u : 0xffffffffu;
+	const uint32_t nt        = slot == 0 ? 64u : slot == 3 ? 1024u : 512u;
+	const uint64_t T = ((uint64_t {cs.cs_user_sgpr.value[1]} << 32u) | cs.cs_user_sgpr.value[0]) & Mask48;
+	const auto     h = ReadClothHeader(T, max_verts, bend, nt);
+	s.takes++;
+	if (h.reason != 0 || !h.read) {
+		s.invalid++;
+		if (!s.have_first) {
+			s.first      = h;
+			s.have_first = true;
+		}
+	}
+	if (s.last.size() > 8192) s.last.clear();
+	s.last[T] = h;
+	if (counters == nullptr) {
+		counters = std::make_unique<Buffer>(context.GetGraphics(), context.GetCommandScheduler(), MemoryUsage::Download, 0,
+		                                    AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, 352);
+		std::memset(counters->Mapped().data(), 0, 352);
+		counters->Flush(0, 352);
+	}
+	const auto now = static_cast<int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                          std::chrono::steady_clock::now().time_since_epoch())
+	                                          .count());
+	if (s.last_print == 0) s.last_print = now;
+	if (now - s.last_print < 10'000'000'000ll) return;
+	s.last_print = now;
+	counters->Invalidate(0, 352);
+	auto* w = reinterpret_cast<uint32_t*>(counters->Mapped().data());
+	const uint64_t refusals = w[10];
+	std::string text = fmt::format("[kyty-cloth-guard] last 10 s: {} cloth takes, {} with a header the guard refuses on the CPU's copy{}; GPU refusals {} (total {})\n",
+	                               s.takes, s.invalid, s.have_first ? " (first: " + ClothHeaderText(s.first) + ")" : std::string(),
+	                               refusals - s.gpu_seen, refusals);
+	s.gpu_seen = refusals;
+	if (w[11] != 0) {
+		ClothHeader g;
+		g.read   = true;
+		g.T      = (uint64_t {w[13]} << 32u) | w[12];
+		g.P      = (uint64_t {w[15]} << 32u) | w[14];
+		g.nverts = w[16];
+		g.d8     = w[17];
+		g.groups = w[18];
+		g.bends  = w[19];
+		g.evals  = (uint64_t {w[21]} << 32u) | w[20];
+		g.a4     = w[22];
+		g.reason = w[23];
+		text += "[kyty-cloth-guard] GPU refused: " + ClothHeaderText(g) + "\n";
+		text += "[kyty-cloth-guard]   CPU now:  " + ClothHeaderText(ReadClothHeader(g.T, max_verts, bend, nt)) + "\n";
+		const auto at = s.last.find(g.T);
+		text += "[kyty-cloth-guard]   CPU at its last take: " +
+		        (at != s.last.end() ? ClothHeaderText(at->second) : std::string("(not taken in the last period)")) + "\n";
+		w[11] = 0;
+		counters->Flush(44, 4);
+	}
+	std::fputs(text.c_str(), stderr);
+	s.takes      = 0;
+	s.invalid    = 0;
+	s.have_first = false;
+}
+}
+
 bool TranslatedShaders::TryTake(const HW::ComputeShaderInfo& cs, uint32_t groups_x, uint32_t groups_y,
                                 uint32_t groups_z, uint32_t queue) {
 	static const bool enabled = Batching() && std::getenv("KYTY_TRANSLATED_BYPASS") != nullptr;
@@ -1450,6 +1583,9 @@ bool TranslatedShaders::TryTake(const HW::ComputeShaderInfo& cs, uint32_t groups
 		stats.declined++;
 		stats.decline_reasons[std::min<uint32_t>(g_walker_decline, 3u)]++;
 		return false;
+	}
+	if (translation->walker_cloth && ClothGuardLogOn()) {   // sr64-9f clothguardlog.py
+		ClothGuardLog(translation->name, cs, m_counters, m_context);
 	}
 	// once per open batch for each range (instances share palettes and collider sets; nothing between the takes
 	// of one batch may change what the batch reads: no guest sync, no other operation, no submit)

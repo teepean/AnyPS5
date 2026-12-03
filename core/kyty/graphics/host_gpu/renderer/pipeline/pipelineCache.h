@@ -970,6 +970,10 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
                             vk::PipelineCache                          driver_cache);
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const ShaderModule& module, vk::PipelineCache driver_cache);
+void TwoStageSwap(PipelineCache::Pipeline& pipeline, uint64_t hash);   // sr64-9f twostage.py
+void TwoStageSetPersistentCache(vk::PipelineCache cache);   // sr64-9f twostagepersist.py
+bool TwoStageDropPersistentCache();   // true: the worker still compiles into it, do not destroy it
+bool TwoStageTakePersistDirty();
 vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                                  const ShaderModule& module, vk::PipelineCache driver_cache,
                                  bool lookup, std::chrono::nanoseconds* driver_time = nullptr);

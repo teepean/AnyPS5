@@ -1448,6 +1448,14 @@ bool RayTracing::RecordBuildBatch(const CommandRecorder& command, bool urgent_on
 	}
 	const auto* copy  = command.CopyArray(records.data(), records.size());
 	const auto  count = static_cast<uint32_t>(records.size());
+	{   // sr64-9f astags.py: BLAS builds in the hang report's work ring (0x1b)
+		uint64_t triangles = 0;
+		for (const auto& record: records) {
+			triangles += uint64_t {record.capacity0} + record.capacity1;
+		}
+		Sr9fNoteInternalWork((uint64_t {0x1b} << 56u) | (uint64_t {std::min<uint32_t>(count, 255u)} << 48u) |
+		                     std::min<uint64_t>(triangles, (uint64_t {1} << 48u) - 1));
+	}
 	command.Custom([copy, count](vk::CommandBuffer c) {
 		std::vector<vk::AccelerationStructureGeometryKHR>              geometries(count * 2);
 		std::vector<vk::AccelerationStructureBuildGeometryInfoKHR>     infos(count);
@@ -1783,6 +1791,7 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 		const auto handle    = m_tlas;
 		const auto instances = m_instances->BufferDeviceAddress();
 		const auto scratch   = m_build_scratch->BufferDeviceAddress();
+		Sr9fNoteInternalWork((uint64_t {0x1c} << 56u) | static_cast<uint64_t>(tlas_count));   // sr64-9f astags.py
 		command.Custom([handle, instances, scratch, tlas_count](vk::CommandBuffer c) {
 			vk::AccelerationStructureGeometryKHR geometry {};
 			geometry.geometryType = vk::GeometryTypeKHR::eInstances;

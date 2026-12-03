@@ -1196,6 +1196,47 @@ bool GuestGpu::DecisionReady(const volatile void* address, size_t size) {
 	return false;
 }
 
+// teemu decisionreadback.py KYTY_DECISION_READBACK=1: see ReadDecisionMemoryImpl; the tags below say which packet and
+// queue read the value (set by CommandProcessor right before the read, taken by the read)
+namespace {
+bool DecisionReadbackOn() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_DECISION_READBACK");
+		return value != nullptr && (value[0] == '1' || value[0] == '2');   // sr64-9f decisionreadback2.py: 2 = detect only
+	}();
+	return on;
+}
+bool DecisionReadbackDetectOnly() {   // sr64-9f decisionreadback2.py
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_DECISION_READBACK");
+		return value != nullptr && value[0] == '2';
+	}();
+	return on;
+}
+thread_local const char* t_decision_kind   = nullptr;
+thread_local const char* t_decision_marker = nullptr;
+thread_local int         t_decision_queue  = -1;
+std::atomic<uint64_t>    g_decision_rb_reads {0}, g_decision_rb_stale {0}, g_decision_rb_logged {0};
+std::atomic<int64_t>     g_decision_rb_last {0};
+void NoteDecisionReadbackStats() {
+	const auto now  = Common::SteadyNs();
+	auto       last = g_decision_rb_last.load(std::memory_order_relaxed);
+	if (last == 0) {
+		g_decision_rb_last.compare_exchange_strong(last, now);
+		return;
+	}
+	if (now - last < 10'000'000'000ll || !g_decision_rb_last.compare_exchange_strong(last, now)) {
+		return;
+	}
+	std::fprintf(stderr,
+	             "[kyty-decision-readback] last %.0f s: %llu decision reads of GPU-modified bytes read back, %llu stale "
+	             "plain reads\n",
+	             static_cast<double>(now - last) / 1e9,
+	             static_cast<unsigned long long>(g_decision_rb_reads.exchange(0, std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(g_decision_rb_stale.exchange(0, std::memory_order_relaxed)));
+}
+}
+
 __attribute__((noinline)) void GuestGpu::ReadDecisionMemoryImpl(const volatile void* address, void* value, size_t size) {
 	ForgetExecutedWrites();
 	const auto begin = reinterpret_cast<uint64_t>(address);
@@ -1230,6 +1271,44 @@ __attribute__((noinline)) void GuestGpu::ReadDecisionMemoryImpl(const volatile v
 		ExecuteSync([this, begin, size] { SettleInPlaceLabels(m_renderer.GetCommandScheduler(), begin, size); });
 	}
 #endif
+	if (DecisionReadbackOn()) {   // teemu decisionreadback.py
+		const char* kind   = t_decision_kind != nullptr ? t_decision_kind : "predication";
+		const char* marker = t_decision_marker != nullptr ? t_decision_marker : "-";
+		const int   queue  = t_decision_queue;
+		t_decision_kind    = nullptr;
+		t_decision_marker  = nullptr;
+		t_decision_queue   = -1;
+		auto& cache        = m_renderer.GetBufferCache();
+		if (size <= 16 && GuestRange {begin, size}.Valid() && cache.MayBeGpuModified(begin, size) &&
+		    cache.IsRegionGpuModified(begin, size)) {
+			uint8_t plain[16] {};
+			CopyFromGuest(plain, address, size);
+			cache.ReadMemory(begin, size);
+			CopyFromGuest(value, address, size);
+			g_decision_rb_reads.fetch_add(1, std::memory_order_relaxed);
+			if (std::memcmp(plain, value, size) != 0) {
+				g_decision_rb_stale.fetch_add(1, std::memory_order_relaxed);
+				const auto n = g_decision_rb_logged.fetch_add(1, std::memory_order_relaxed) + 1;
+				if (n <= 200 || (n & (n - 1)) == 0) {
+					uint64_t was = 0, now = 0;
+					std::memcpy(&was, plain, std::min<size_t>(size, sizeof(was)));
+					std::memcpy(&now, value, std::min<size_t>(size, sizeof(now)));
+					std::fprintf(stderr,
+					             "[stale-decision] #%llu t=%lld %s q%02x addr=0x%llx size %zu plain 0x%llx read back 0x%llx "
+					             "marker=%s\n",
+					             static_cast<unsigned long long>(n), static_cast<long long>(Common::SteadyNs()), kind,
+					             static_cast<unsigned>(queue & 0xff), static_cast<unsigned long long>(begin), size,
+					             static_cast<unsigned long long>(was), static_cast<unsigned long long>(now), marker);
+				}
+				if (DecisionReadbackDetectOnly()) {   // sr64-9f decisionreadback2.py: keep the old (plain) value
+					std::memcpy(value, plain, size);
+				}
+			}
+			NoteDecisionReadbackStats();
+			return;
+		}
+		NoteDecisionReadbackStats();
+	}
 	CopyFromGuest(value, address, size);
 }
 
@@ -1950,8 +2029,13 @@ void CommandProcessor::EmitHostCommand(Common::UniqueFunction<void>&& command) {
 	EmitCallback(std::move(command));
 }
 
+void CommandProcessor::NoteDecisionKind(const char* kind) noexcept {   // teemu decisionreadback.py
+	t_decision_kind = kind;
+}
+
 bool CommandProcessor::DecisionReady(const volatile void* address, size_t size) {
 	if (m_pipeline == nullptr || m_pipeline->DecisionReady(address, size)) {
+		NoteDecisionKind("condexec");   // teemu decisionreadback.py
 		return true;
 	}
 	SuspendPm4();
@@ -1961,6 +2045,8 @@ bool CommandProcessor::DecisionReady(const volatile void* address, size_t size) 
 void CommandProcessor::ReadDecisionMemory(const volatile void* address, void* value,
                                           size_t size) {
 	if (m_pipeline != nullptr) {
+		t_decision_queue  = m_interrupt_event_id;   // teemu decisionreadback.py
+		t_decision_marker = m_guest_markers.empty() ? "-" : m_guest_markers.back();
 		m_pipeline->ReadDecisionMemory(address, value, size);
 		return;
 	}
@@ -2346,6 +2432,155 @@ void NoteDrainKept(bool known) {
 }
 }
 
+// sr64-9f KYTY_GPU_OP_TIMES=1: GPU time per operation (timestamp queries; SR64-work/e5/plog/gpuoptimes2.py)
+namespace {
+struct GpuOpTimes {
+	static constexpr uint32_t PoolSize = 1u << 16u;
+	struct Rec {
+		uint32_t    query;
+		uint64_t    a, b;   // dispatch: hash (or 0), code address; draw: vertex code, pixel code
+		const char* marker;
+		uint32_t    kind, queue;
+		uint64_t    seq;
+	};
+	struct Key {
+		uint64_t  a, b;
+		uintptr_t marker;
+		uint32_t  kind, queue;
+		auto      operator<=>(const Key&) const = default;
+	};
+	struct Agg {
+		uint64_t    count = 0, ns = 0, raw_ns = 0, max_ns = 0;
+		const char* marker = nullptr;
+	};
+	bool                 on = false;
+	bool                 created = false;
+	uint64_t             long_ns = 5'000'000;
+	vk::Device           device;
+	vk::QueryPool        pool;
+	double               period_ns = 1.0;
+	uint32_t             next = 0;
+	std::vector<uint8_t> busy;
+	std::deque<Rec>      pending;
+	std::map<Key, Agg>   agg;
+	uint64_t             last_end = 0, outside_ns = 0, dropped = 0, ops = 0, longs = 0;
+	int64_t              last_print = 0;
+	uint64_t             frames_at = 0;
+	static GpuOpTimes& Get() {
+		static GpuOpTimes t = [] {
+			GpuOpTimes g;
+			const char* value = std::getenv("KYTY_GPU_OP_TIMES");
+			g.on              = value != nullptr && value[0] == '1';
+			if (const char* ms = std::getenv("KYTY_GPU_OP_LONG_MS"); ms != nullptr) {
+				g.long_ns = static_cast<uint64_t>(std::strtod(ms, nullptr) * 1e6);
+			}
+			return g;
+		}();
+		return t;
+	}
+	bool Create(GraphicContext& graphics) {
+		if (created) return pool != nullptr;
+		created   = true;
+		device    = graphics.device;
+		period_ns = graphics.physical_device_properties.limits.timestampPeriod;
+		vk::QueryPoolCreateInfo info {};
+		info.queryType  = vk::QueryType::eTimestamp;
+		info.queryCount = PoolSize;
+		if (device.createQueryPool(&info, nullptr, &pool) != vk::Result::eSuccess) {
+			pool = nullptr;
+			std::fprintf(stderr, "[kyty-gpu-op-times] could not create the timestamp query pool\n");
+			return false;
+		}
+		device.resetQueryPool(pool, 0, PoolSize);
+		busy.assign(PoolSize / 2, 0);
+		return true;
+	}
+	static std::string Marker(const char* m) {
+		std::string s = m != nullptr && m[0] != '\0' ? m : "-";
+		for (auto& c: s) {
+			if (c == ' ') c = '_';
+		}
+		return s;
+	}
+	void Poll(uint64_t frame) {
+		while (!pending.empty()) {
+			const auto& r = pending.front();
+			std::array<uint64_t, 4> data {};
+			const auto result = device.getQueryPoolResults(pool, r.query, 2, sizeof(data), data.data(), 2 * sizeof(uint64_t),
+			                                               vk::QueryResultFlagBits::e64 |
+			                                                   vk::QueryResultFlagBits::eWithAvailability);
+			if (result != vk::Result::eSuccess || data[1] == 0 || data[3] == 0) break;
+			const auto begin = static_cast<uint64_t>(static_cast<double>(data[0]) * period_ns);
+			const auto end   = static_cast<uint64_t>(static_cast<double>(data[2]) * period_ns);
+			uint64_t   attributed = 0, gap = 0;
+			if (end > last_end) {
+				const auto from = std::max(begin, last_end);
+				attributed      = end > from ? end - from : 0;
+				if (last_end != 0 && begin > last_end) {
+					gap = begin - last_end;
+					outside_ns += gap;
+				}
+				last_end = end;
+			}
+			const uint64_t raw = end > begin ? end - begin : 0;
+			auto&          a   = agg[{r.a, r.b, reinterpret_cast<uintptr_t>(r.marker), r.kind, r.queue}];
+			a.count++;
+			a.ns += attributed;
+			a.raw_ns += raw;
+			a.max_ns = std::max(a.max_ns, attributed);
+			a.marker = r.marker;
+			if (attributed >= long_ns || raw >= 4 * long_ns) {
+				longs++;
+				std::fprintf(stderr,
+				             "[kyty-gpu-op-long] %.2f ms (raw %.2f, idle gap before %.2f) q%u k%u %016llx %llx %s seq %llu "
+				             "flip %llu\n",
+				             static_cast<double>(attributed) / 1e6, static_cast<double>(raw) / 1e6,
+				             static_cast<double>(gap) / 1e6, r.queue, r.kind, static_cast<unsigned long long>(r.a),
+				             static_cast<unsigned long long>(r.b), Marker(r.marker).c_str(),
+				             static_cast<unsigned long long>(r.seq), static_cast<unsigned long long>(frame));
+			}
+			busy[r.query / 2] = 0;
+			pending.pop_front();
+		}
+		const auto now = Common::SteadyNs();
+		if (last_print == 0) {
+			last_print = now;
+			frames_at  = frame;
+			return;
+		}
+		if (now - last_print < 10'000'000'000ll) return;
+		const double frames = static_cast<double>(std::max<uint64_t>(frame - frames_at, 1));
+		last_print = now;
+		frames_at  = frame;
+		std::vector<std::pair<Key, Agg>> rows(agg.begin(), agg.end());
+		std::ranges::sort(rows, [](const auto& x, const auto& y) { return x.second.ns > y.second.ns; });
+		uint64_t total = 0, worst = 0;
+		for (const auto& [k, a]: rows) {
+			total += a.ns;
+			worst = std::max(worst, a.max_ns);
+		}
+		std::string text = fmt::format(
+		    "[kyty-gpu-op-times] {:.0f} frames: attributed {:.2f} ms/frame, outside operations {:.2f} ms/frame, {} ops, "
+		    "{} dropped, {} programs, longest op {:.2f} ms, {} ops of {:.1f} ms or more\n",
+		    frames, static_cast<double>(total) / 1e6 / frames, static_cast<double>(outside_ns) / 1e6 / frames, ops,
+		    dropped, rows.size(), static_cast<double>(worst) / 1e6, longs, static_cast<double>(long_ns) / 1e6);
+		for (size_t i = 0; i < std::min<size_t>(rows.size(), 40); i++) {
+			const auto& [k, a] = rows[i];
+			text += fmt::format("[kyty-gpu-op-times] {:.3f} ms/frame {:.1f}/frame raw {:.3f} max {:.2f} q{} k{} {:016x} {:x} {}\n",
+			                    static_cast<double>(a.ns) / 1e6 / frames, static_cast<double>(a.count) / frames,
+			                    static_cast<double>(a.raw_ns) / 1e6 / frames, static_cast<double>(a.max_ns) / 1e6, k.queue,
+			                    k.kind, k.a, k.b, Marker(a.marker));
+		}
+		std::fputs(text.c_str(), stderr);
+		agg.clear();
+		outside_ns = 0;
+		ops        = 0;
+		dropped    = 0;
+		longs      = 0;
+	}
+};
+} // namespace
+
 void CommandProcessor::Execute(GpuOperation& operation) {
 	EXIT_IF(operation.processor != this);
 	if (BufferCache::AheadClassifyOn()) m_renderer.GetBufferCache().ClassifyAheadRefusals();
@@ -2473,6 +2708,50 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 		}
 		scratch->Fill(0, gpu_bytes, 0);
 	}
+	// sr64-9f KYTY_GPU_OP_TIMES=1: timestamps around the operation (lane 0)
+	struct GpuOpTimer {
+		CommandProcessor& cp;
+		GpuOperation&     op;
+		uint32_t          query;
+		~GpuOpTimer() {
+			if (query == UINT32_MAX) return;
+			auto& t = GpuOpTimes::Get();
+			if (CommandScheduler::CurrentLane() != 0) {
+				t.busy[query / 2] = 0;
+				return;
+			}
+			cp.GetScheduler().Current().Handle().writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, t.pool, query + 1);
+			const bool dispatch = op.kind == GpuOperationKind::DispatchDirect || op.kind == GpuOperationKind::DispatchIndirect;
+			uint64_t   a = 0, b = 0;
+			if (dispatch) {
+				a = cp.m_renderer.GetRenderExecutor().m_last_dispatch.hash;
+				b = op.state.shaders != nullptr ? op.state.shaders->GetCs().cs_regs.data_addr : 0;
+			} else if (IsDrawOperation(op.kind) && op.state.shaders != nullptr) {
+				a = op.state.shaders->GetVs().gs_regs.data_addr != 0 ? op.state.shaders->GetVs().gs_regs.data_addr
+				                                                     : op.state.shaders->GetVs().es_regs.data_addr;
+				b = op.state.shaders->GetPs().ps_regs.data_addr;
+			}
+			t.pending.push_back({query, a, b, op.marker, static_cast<uint32_t>(op.kind),
+			                     static_cast<uint32_t>(cp.m_interrupt_event_id), op.sequence});
+			t.ops++;
+			t.Poll(cp.m_renderer.FlipNumber());
+		}
+	} gpu_op_timer {*this, operation, [&]() -> uint32_t {
+		                auto& t = GpuOpTimes::Get();
+		                if (!t.on || CommandScheduler::CurrentLane() != 0 || !t.Create(m_renderer.GetGraphics())) {
+			                return UINT32_MAX;
+		                }
+		                const auto query = t.next;
+		                if (t.busy[query / 2] != 0) {
+			                t.dropped++;
+			                return UINT32_MAX;
+		                }
+		                t.next = (t.next + 2) % GpuOpTimes::PoolSize;
+		                t.busy[query / 2] = 1;
+		                t.device.resetQueryPool(t.pool, query, 2);
+		                GetScheduler().Current().Handle().writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, t.pool, query);
+		                return query;
+	                }()};
 	RenderExecutor::s_exec_sequence = operation.sequence;
 	RenderExecutor::s_exec_queue    = static_cast<uint32_t>(m_interrupt_event_id);
 	m_renderer.GetRenderExecutor().SetTableTicket(operation.table_ticket);
@@ -2797,6 +3076,7 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 	if (m_pipeline != nullptr) {
 		m_pipeline->ClearDecisionWaits();
 	}
+	NoteDecisionKind("waitregmem");   // teemu decisionreadback.py
 	if (TestWaitRegMemValue(ReadDecisionValue<T>(addr), ref, mask, func)) {
 		if (m_wait_blocked_since != 0) {
 			if (WaitStatsOn()) {
